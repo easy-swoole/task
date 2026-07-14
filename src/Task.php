@@ -60,7 +60,7 @@ class Task
         }
     }
 
-    function __construct(Config $config = null)
+    function __construct(Config|null $config = null)
     {
         $this->taskIdAtomic = new Long(0);
         $this->table = new Table(512);
@@ -129,7 +129,7 @@ class Task
         return  $ret;
     }
 
-    public function async($task,callable $finishCallback = null,$taskWorkerId = null,float $timeout = null):?int
+    public function async($task,callable|null $finishCallback = null,int|null $taskWorkerId = null,float|null $timeout = null):?int
     {
         if($taskWorkerId === null){
             $taskWorkerId = $this->randomWorkerId();
@@ -166,7 +166,7 @@ class Task
         return rand(0,$this->config->getWorkerNum() - 1);
     }
 
-    private function sendAndRecv(Package $package,int $id,float $timeout = null)
+    private function sendAndRecv(Package $package,int $id,float|null $timeout = null)
     {
         if($timeout === null){
             $timeout = $this->config->getTimeout();
