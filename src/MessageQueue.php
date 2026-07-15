@@ -11,7 +11,7 @@ class MessageQueue implements TaskQueueInterface
     private $queue;
     private $key;
 
-    function __construct(string $key = null)
+    function __construct(string|null $key = null)
     {
         if($key === null){
             $key = ftok(__FILE__, 'a');
