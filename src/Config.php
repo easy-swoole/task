@@ -5,29 +5,29 @@ namespace EasySwoole\Task;
 
 
 use EasySwoole\Spl\SplBean;
-use EasySwoole\Task\AbstractInterface\TaskQueueInterface;
+use EasySwoole\Task\AbstractInterface\TaskInterface;
 
 class Config extends SplBean
 {
-    protected $tempDir;
-    protected $workerNum = 3;
-    protected $serverName = 'EasySwoole';
-    protected $maxRunningNum = 128;
-    protected $maxPackageSize = 1024 * 1024 * 2;//2M
+    public const MAX_WORKER_NUM = 512;
+    public const MIN_PACKAGE_SIZE = 512;
+
+    protected string $tempDir;
+    protected int $workerNum = 3;
+    protected string $serverName = 'EasySwoole';
+    protected int $maxRunningNum = 128;
+    protected int $maxPackageSize = 1024 * 1024 * 2;//2M
     /**
      * @var float
      */
-    protected $timeout = 5.0;
-    protected $onException;
-    /**
-     * @var TaskQueueInterface
-     */
-    protected $taskQueue;
+    protected float $pushTimeOut = 5.0;
+    protected mixed $onException = null;
+    protected array $taskRegistry = [];
 
     /**
      * @return float|int
      */
-    public function getMaxPackageSize()
+    public function getMaxPackageSize(): int
     {
         return $this->maxPackageSize;
     }
@@ -35,15 +35,18 @@ class Config extends SplBean
     /**
      * @param float|int $maxPackageSize
      */
-    public function setMaxPackageSize($maxPackageSize): void
+    public function setMaxPackageSize(int $maxPackageSize): void
     {
+        if ($maxPackageSize < self::MIN_PACKAGE_SIZE) {
+            throw new \InvalidArgumentException('max package size must be at least ' . self::MIN_PACKAGE_SIZE . ' bytes');
+        }
         $this->maxPackageSize = $maxPackageSize;
     }
 
     /**
      * @return mixed
      */
-    public function getTempDir()
+    public function getTempDir(): string
     {
         return $this->tempDir;
     }
@@ -51,8 +54,11 @@ class Config extends SplBean
     /**
      * @param mixed $tempDir
      */
-    public function setTempDir($tempDir): void
+    public function setTempDir(string $tempDir): void
     {
+        if (trim($tempDir) === '') {
+            throw new \InvalidArgumentException('temp directory cannot be empty');
+        }
         $this->tempDir = $tempDir;
     }
 
@@ -69,6 +75,9 @@ class Config extends SplBean
      */
     public function setWorkerNum(int $workerNum): void
     {
+        if ($workerNum < 1 || $workerNum > self::MAX_WORKER_NUM) {
+            throw new \InvalidArgumentException('worker number must be between 1 and ' . self::MAX_WORKER_NUM);
+        }
         $this->workerNum = $workerNum;
     }
 
@@ -85,6 +94,9 @@ class Config extends SplBean
      */
     public function setServerName(string $serverName): void
     {
+        if (trim($serverName) === '' || str_contains($serverName, '/')) {
+            throw new \InvalidArgumentException('server name cannot be empty or contain a slash');
+        }
         $this->serverName = $serverName;
     }
 
@@ -101,29 +113,35 @@ class Config extends SplBean
      */
     public function setMaxRunningNum(int $maxRunningNum): void
     {
+        if ($maxRunningNum < 1) {
+            throw new \InvalidArgumentException('max running number must be greater than zero');
+        }
         $this->maxRunningNum = $maxRunningNum;
     }
 
     /**
      * @return float
      */
-    public function getTimeout(): float
+    public function getPushTimeOut(): float
     {
-        return $this->timeout;
+        return $this->pushTimeOut;
     }
 
     /**
-     * @param float $timeout
+     * @param float $pushTimeOut
      */
-    public function setTimeout(float $timeout): void
+    public function setPushTimeOut(float $pushTimeOut): void
     {
-        $this->timeout = $timeout;
+        if (!is_finite($pushTimeOut)) {
+            throw new \InvalidArgumentException('push timeout must be finite');
+        }
+        $this->pushTimeOut = $pushTimeOut;
     }
 
     /**
      * @return mixed
      */
-    public function getOnException()
+    public function getOnException(): callable|null
     {
         return $this->onException;
     }
@@ -131,31 +149,45 @@ class Config extends SplBean
     /**
      * @param mixed $onException
      */
-    public function setOnException($onException): void
+    public function setOnException(mixed $onException): void
     {
+        if ($onException !== null && !is_callable($onException)) {
+            throw new \InvalidArgumentException('exception handler must be callable or null');
+        }
         $this->onException = $onException;
     }
 
-    /**
-     * @return TaskQueueInterface
-     */
-    public function getTaskQueue(): ?TaskQueueInterface
+    public function getTaskRegistry(): array
     {
-        return $this->taskQueue;
+        return $this->taskRegistry;
     }
 
-    /**
-     * @param TaskQueueInterface $taskQueue
-     */
-    public function setTaskQueue(TaskQueueInterface $taskQueue): void
+    public function addRegistryTask(string $taskClass): void
     {
-        $this->taskQueue = $taskQueue;
+        // 注册表只保存 TaskInterface 实现类的类名；重复添加保持幂等。
+        if (!is_subclass_of($taskClass, TaskInterface::class)) {
+            throw new \InvalidArgumentException('registry task must implement TaskInterface');
+        }
+        if (!in_array($taskClass, $this->taskRegistry, true)) {
+            $this->taskRegistry[] = $taskClass;
+        }
+    }
+
+    public function isTaskAllowed(string $taskClass): bool
+    {
+        // 注册表为空表示关闭白名单；一旦配置，就只允许明确登记的任务类。
+        return $this->taskRegistry === [] || in_array($taskClass, $this->taskRegistry, true);
     }
 
     protected function initialize(): void
     {
         if(empty($this->tempDir)){
-            $this->tempDir = getcwd();
+            // 保持历史默认行为；目录较深时应由应用显式改为 /tmp 等短路径。
+            $currentDirectory = getcwd();
+            if ($currentDirectory === false) {
+                throw new \RuntimeException('unable to determine current working directory');
+            }
+            $this->tempDir = $currentDirectory;
         }
     }
 }

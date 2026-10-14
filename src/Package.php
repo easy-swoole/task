@@ -3,65 +3,37 @@
 
 namespace EasySwoole\Task;
 
+use EasySwoole\Task\AbstractInterface\TaskInterface;
 
 class Package
 {
     const ASYNC = 1;
     const SYNC = 2;
-    protected $type;
-    protected $task;
-    protected $onFinish;
+    protected ?int $type = null;
+    protected ?TaskInterface $task = null;
     /**
      * @var float
      */
-    protected $expire;
+    protected float $expire = -1.0;
 
-    /**
-     * @return mixed
-     */
-    public function getType()
+    public function getType(): ?int
     {
         return $this->type;
     }
 
-    /**
-     * @param mixed $type
-     */
-    public function setType($type): void
+    public function setType(int $type): void
     {
         $this->type = $type;
     }
 
-    /**
-     * @return mixed
-     */
-    public function getTask()
+    public function getTask(): ?TaskInterface
     {
         return $this->task;
     }
 
-    /**
-     * @param mixed $task
-     */
-    public function setTask($task): void
+    public function setTask(TaskInterface $task): void
     {
         $this->task = $task;
-    }
-
-    /**
-     * @return mixed
-     */
-    public function getOnFinish()
-    {
-        return $this->onFinish;
-    }
-
-    /**
-     * @param mixed $onFinish
-     */
-    public function setOnFinish($onFinish): void
-    {
-        $this->onFinish = $onFinish;
     }
 
     /**
@@ -79,4 +51,5 @@ class Package
     {
         $this->expire = $expire;
     }
+
 }
