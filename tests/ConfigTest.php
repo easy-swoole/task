@@ -18,7 +18,6 @@ final class ConfigTest extends TestCase
         yield 'zero package size' => [static fn (Config $config) => $config->setMaxPackageSize(0)];
         yield 'NaN timeout' => [static fn (Config $config) => $config->setPushTimeOut(NAN)];
         yield 'infinite timeout' => [static fn (Config $config) => $config->setPushTimeOut(INF)];
-        yield 'invalid exception handler' => [static fn (Config $config) => $config->setOnException('not-a-function')];
     }
 
     #[DataProvider('invalidConfigurationProvider')]
@@ -34,6 +33,40 @@ final class ConfigTest extends TestCase
         $config->setPushTimeOut(-1);
 
         self::assertSame(-1.0, $config->getPushTimeOut());
+    }
+
+    public function testWorkerCallbacksAreCallableAndCanBeRetrieved(): void
+    {
+        $config = new Config();
+        $onException = static function (): void {};
+        $onWorkerStart = static function (): void {};
+
+        self::assertNull($config->getOnException());
+        self::assertNull($config->getOnWorkerStart());
+
+        $config->setOnException($onException);
+        $config->setOnWorkerStart($onWorkerStart);
+
+        self::assertSame($onException, $config->getOnException());
+        self::assertSame($onWorkerStart, $config->getOnWorkerStart());
+    }
+
+    public function testWorkerCallbacksRejectNonCallableValues(): void
+    {
+        $config = new Config();
+
+        foreach (['setOnException', 'setOnWorkerStart'] as $setter) {
+            try {
+                $config->{$setter}('not-a-function');
+                self::fail($setter . ' accepted a non-callable value');
+            } catch (TypeError) {
+                self::assertNull(
+                    $setter === 'setOnException'
+                        ? $config->getOnException()
+                        : $config->getOnWorkerStart()
+                );
+            }
+        }
     }
 
     public function testTaskRegistryIsOptionalWhitelist(): void

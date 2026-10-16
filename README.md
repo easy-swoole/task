@@ -144,6 +144,11 @@ $config->setTempDir('/tmp');
 // 可选任务白名单；每次注册一个 TaskInterface 实现类
 $config->addRegistryTask(ExampleTask::class);
 
+$config->setOnWorkerStart(
+    static function (\EasySwoole\Task\Worker $worker): void {
+        // 每个 Worker 启动后执行一次，可在这里初始化 Worker 级资源
+    }
+);
 
 $config->setOnException(
     static function (Throwable $throwable, int $workerIndex): void {
@@ -161,7 +166,10 @@ $config->setOnException(
 | `serverName` | `EasySwoole` | Worker 进程名和 Socket 文件名前缀 |
 | `tempDir` | 当前工作目录 | Unix Socket 文件目录 |
 | `taskRegistry` | `[]` | 可选任务类白名单；空数组表示不限制 |
+| `onWorkerStart` | `null` | Worker 启动回调；每个 Worker 执行一次并接收当前 `Worker` 实例 |
 | `onException` | `null` | Worker 级异常处理回调 |
+
+`onWorkerStart` 在 Worker 状态初始化后、开始监听任务前调用，适合初始化数据库连接、客户端等进程内资源。回调在每个 Worker 进程中分别执行；如果回调抛出异常，该 Worker 将启动失败。
 
 完整 Unix Socket 路径由 `tempDir`、`serverName` 和 Worker ID 组成，按字节计算不能超过 100 字节；路径过长会在创建 Worker 前抛出 `InvalidArgumentException`。项目目录较深时建议将 `tempDir` 设置为 `/tmp` 等短路径。
 

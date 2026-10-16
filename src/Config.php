@@ -22,6 +22,8 @@ class Config extends SplBean
      */
     protected float $pushTimeOut = 5.0;
     protected mixed $onException = null;
+
+    protected mixed $onWorkerStart = null;
     protected array $taskRegistry = [];
 
     /**
@@ -146,15 +148,19 @@ class Config extends SplBean
         return $this->onException;
     }
 
-    /**
-     * @param mixed $onException
-     */
-    public function setOnException(mixed $onException): void
+    public function setOnException(callable $onException): void
     {
-        if ($onException !== null && !is_callable($onException)) {
-            throw new \InvalidArgumentException('exception handler must be callable or null');
-        }
         $this->onException = $onException;
+    }
+
+    function setOnWorkerStart(callable $onWorkerStart): void
+    {
+        $this->onWorkerStart = $onWorkerStart;
+    }
+
+    function getOnWorkerStart(): callable|null
+    {
+        return $this->onWorkerStart;
     }
 
     public function getTaskRegistry(): array

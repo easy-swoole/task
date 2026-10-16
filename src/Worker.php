@@ -39,6 +39,11 @@ class Worker extends AbstractUnixProcess
             'pid'=>$this->getProcess()->pid,
             'startUpTime'=>time()
         ]);
+
+        if(is_callable($this->taskConfig->getOnWorkerStart())){
+            call_user_func($this->taskConfig->getOnWorkerStart(),$this);
+        }
+
         parent::run($arg);
     }
 
