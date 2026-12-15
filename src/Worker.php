@@ -23,6 +23,7 @@ class Worker extends AbstractUnixProcess
      * @var Config
      */
     protected Config $taskConfig;
+    private ?int $previousUmask = null;
 
     public function run($arg): void
     {
@@ -30,21 +31,53 @@ class Worker extends AbstractUnixProcess
         $this->infoTable = $arg['infoTable'];
         $this->taskIdAtomic = $arg['taskIdAtomic'];
         $this->taskConfig = $arg['taskConfig'];
-        // accepting=1 表示监听端可以接单；shutdown 会先置 0，再等待运行中任务完成。
-        $this->infoTable->set($this->workerIndex,[
-            'accepting'=>1,
-            'running'=>0,
-            'success'=>0,
-            'fail'=>0,
-            'pid'=>$this->getProcess()->pid,
-            'startUpTime'=>time()
+        // 重启时先覆盖旧进程留下的状态，监听就绪后再参与调度。
+        $this->infoTable->set($this->workerIndex, [
+            'accepting' => 0,
+            'running' => 0,
+            'success' => 0,
+            'fail' => 0,
+            'pid' => $this->getProcess()->pid,
+            'startUpTime' => time(),
         ]);
 
-        if(is_callable($this->taskConfig->getOnWorkerStart())){
-            call_user_func($this->taskConfig->getOnWorkerStart(),$this);
-        }
+        try {
+            $onStart = $this->taskConfig->getOnWorkerStart();
+            if ($onStart !== null) {
+                $onStart($this);
+            }
+            if ($this->isShutDown) {
+                return;
+            }
 
-        parent::run($arg);
+            // Component 会在绑定前清理已有路径，只允许替换 Socket。
+            $path = $this->getConfig()->getSocketFile();
+            clearstatcache(true, $path);
+            if (is_link($path) || (file_exists($path) && filetype($path) !== 'socket')) {
+                throw new \RuntimeException("Refusing to replace non-socket file {$path}");
+            }
+            $this->previousUmask = umask(0177);
+            parent::run($arg);
+        } finally {
+            $this->restoreUmask();
+            $this->offline();
+        }
+    }
+
+    protected function onListenReady(): void
+    {
+        $this->restoreUmask();
+        if (!$this->isShutDown) {
+            $this->infoTable->set($this->workerIndex, ['accepting' => 1]);
+        }
+    }
+
+    private function restoreUmask(): void
+    {
+        if ($this->previousUmask !== null) {
+            umask($this->previousUmask);
+            $this->previousUmask = null;
+        }
     }
 
     function onAccept(Socket $socket): void
@@ -264,32 +297,27 @@ class Worker extends AbstractUnixProcess
         }
     }
 
-    function onShutDown(): void
+    public function onShutDown(): void
     {
-        // Component 2.5.1 的父类会直接访问尚未初始化的 socketServer；这里自行做安全关闭，
-        // 同时覆盖“进程刚启动、监听 socket 尚未创建就收到 SIGTERM”的竞态窗口。
-        $this->isShutDown = true;
-        if (isset($this->infoTable, $this->workerIndex)
-            && $this->infoTable->exist((string) $this->workerIndex)) {
-            // 先从客户端负载选择中摘除，再关闭监听 socket，避免退出中的 Worker 接收新任务。
-            $this->infoTable->set((string) $this->workerIndex, ['accepting' => 0]);
-        }
-        if (isset($this->socketServer) && !$this->socketServer->isClosed()) {
-            $this->socketServer->close();
-        }
-
-        if (isset($this->infoTable, $this->workerIndex)
-            && $this->infoTable->exist((string) $this->workerIndex)
-            && $this->infoTable->get((string) $this->workerIndex, 'running') <= 0) {
-            // 空闲 Worker 可以立即移除；繁忙 Worker 由最后一个任务在 releaseRunningSlot() 中移除。
-            $this->infoTable->delete((string) $this->workerIndex);
-        }
-
-        // Unix socket 不会随进程退出自动删除；仅删除当前 Worker 自己的监听文件。
-        $socketFile = $this->getConfig()->getSocketFile();
-        if ($socketFile !== '' && file_exists($socketFile)) {
-            @unlink($socketFile);
-        }
+        $this->offline();
+        parent::onShutDown();
     }
 
+    private function offline(): void
+    {
+        if (!isset($this->infoTable, $this->workerIndex)) {
+            return;
+        }
+        $key = (string) $this->workerIndex;
+        $running = $this->infoTable->get($key, 'running');
+        if ($running === false) {
+            return;
+        }
+        if ($running > 0) {
+            // 运行中的任务仍要更新统计，由最后一个任务释放名额时删除状态行。
+            $this->infoTable->set($key, ['accepting' => 0]);
+        } else {
+            $this->infoTable->delete($key);
+        }
+    }
 }

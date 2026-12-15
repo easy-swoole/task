@@ -6,6 +6,7 @@
 
 - PHP 8.1+
 - Swoole 5.1+
+- `easyswoole/component` `^2.5.8`
 
 ## 安装
 
@@ -104,7 +105,7 @@ $result = $task->sync(new ExampleTask(), 3.0);
 
 ## Worker 退出与任务编码注意事项
 
-Worker 收到 SIGTERM 后采用优雅退出：停止监听并拒绝新任务，已经开始的任务继续执行；最后一个任务结束后清理共享状态记录和 Unix Socket 文件，然后进程正常退出。组件不会强制取消已经开始的业务任务。
+Worker 收到 SIGTERM 后停止接单并退出监听，等待已开始的任务执行完毕后正常退出。
 
 因此，任务实现必须能够在有限时间内自行结束：
 
@@ -169,7 +170,7 @@ $config->setOnException(
 | `onWorkerStart` | `null` | Worker 启动回调；每个 Worker 执行一次并接收当前 `Worker` 实例 |
 | `onException` | `null` | Worker 级异常处理回调 |
 
-`onWorkerStart` 在 Worker 状态初始化后、开始监听任务前调用，适合初始化数据库连接、客户端等进程内资源。回调在每个 Worker 进程中分别执行；如果回调抛出异常，该 Worker 将启动失败。
+`onWorkerStart` 在每个 Worker 开始监听前调用一次，适合初始化数据库连接等进程内资源。初始化期间 `accepting=0`。Socket 监听成功后，Component 调用 `onListenReady()`，Worker 才将 `accepting` 设为 `1`。启动回调抛出异常、绑定失败或初始化期间收到退出信号时，Worker 会清理状态记录。
 
 完整 Unix Socket 路径由 `tempDir`、`serverName` 和 Worker ID 组成，按字节计算不能超过 100 字节；路径过长会在创建 Worker 前抛出 `InvalidArgumentException`。项目目录较深时建议将 `tempDir` 设置为 `/tmp` 等短路径。
 
@@ -213,7 +214,7 @@ $status = $task->status();
 
 每个 Worker 的状态包含：
 
-- `accepting`：是否接受新任务；退出中的 Worker 为 `0`，不会再被客户端选中
+- `accepting` 为 `1` 表示可接单，初始化和退出期间为 `0`
 - `running`：正在执行的任务数
 - `success`：成功任务数
 - `fail`：失败或被丢弃的任务数
@@ -237,6 +238,10 @@ composer test
 ```text
 {tempDir}/{serverName}.TaskWorker.{workerId}.sock
 ```
+
+**同一 `tempDir` 下同时运行的多个 Task 实例必须使用不同的 `serverName`。** 文件名固定，Component 会在绑定前清理同路径的旧 Socket。同名实例可能覆盖正在使用的监听路径。
+
+路径已被普通文件、目录或符号链接占用时，Worker 会拒绝启动。Worker 创建 Socket 时临时使用 `umask(0177)`，使 Socket 权限为 `0600`。监听就绪或绑定失败时恢复原掩码，业务代码沿用原来的文件权限设置。
 
 完整路径按字节计算最多允许 100 字节。macOS 的 `sockaddr_un.sun_path` 通常为 104 字节，Linux 通常为 108 字节；限制为 100 字节是为了给结尾空字符和不同系统实现预留空间。
 
@@ -297,12 +302,11 @@ Worker 在收到任务后和真正开始执行前都会检查截止时间。尚�
 
 ### 优雅退出
 
-Worker 收到 SIGTERM 后按照以下顺序退出：
+Worker 收到 SIGTERM 后先退出调度，再由 Component 停止监听。
 
-1. 将共享状态中的 `accepting` 设置为 `0`，客户端立即停止向它投递新任务。
-2. 关闭监听 Unix Socket。
-3. 删除 Unix Socket 文件。
-4. 没有运行中任务时立即删除状态行。
-5. 有运行中任务时等待任务自然完成，由最后一个任务释放并发槽位时删除状态行。
+- 空闲 Worker 立即删除状态行。
+- 忙碌 Worker 将 `accepting` 设为 `0`，保留运行统计，直到最后一个任务释放并发名额时删除状态行。
+
+正常退出时，Swoole 释放监听 Socket。进程被强杀后若留下 Socket 文件，Component 会在下次启动时清理并复用该路径。
 
 组件不会主动取消已经开始的任务。任务必须具备明确退出条件；CPU 死循环和永久阻塞会阻止 Worker 完成优雅退出。

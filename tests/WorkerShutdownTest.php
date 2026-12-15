@@ -6,45 +6,30 @@ use EasySwoole\Task\Worker;
 use EasySwoole\Component\Process\Socket\UnixProcessConfig;
 use PHPUnit\Framework\TestCase;
 use Swoole\Process;
-use Swoole\Atomic\Long;
 use Swoole\Table;
 
 final class WorkerShutdownTest extends TestCase
 {
-    public function testWorkerStartCallbackReceivesStartedWorker(): void
+    public function testStartupFailureRemovesInitializingWorker(): void
     {
-        $processConfig = new UnixProcessConfig();
-        $processConfig->setSocketFile('/tmp/es-task-start-' . getmypid() . '.sock');
-        $worker = new Worker($processConfig);
-        $infoTable = new Table(1);
-        $infoTable->column('accepting', Table::TYPE_INT, 1);
-        $infoTable->column('running', Table::TYPE_INT, 8);
-        $infoTable->column('success', Table::TYPE_INT, 8);
-        $infoTable->column('fail', Table::TYPE_INT, 8);
-        $infoTable->column('pid', Table::TYPE_INT, 8);
-        $infoTable->column('startUpTime', Table::TYPE_INT, 8);
-        $infoTable->create();
         $config = new Config();
-        $callbackWorker = null;
-        $config->setOnWorkerStart(static function (Worker $startedWorker) use (&$callbackWorker): void {
-            $callbackWorker = $startedWorker;
+        $config->setWorkerNum(1);
+        $config->setTempDir('/tmp');
+        $task = new Task($config);
+        $worker = $task->__initProcess()[0];
+        $config->setOnWorkerStart(static function (Worker $startedWorker) use ($task, &$startup): void {
+            $startup = [$startedWorker, $task->status()[0]['accepting']];
             throw new RuntimeException('worker-started');
         });
 
         try {
-            $worker->run([
-                'workerIndex' => 0,
-                'infoTable' => $infoTable,
-                'taskIdAtomic' => new Long(),
-                'taskConfig' => $config,
-            ]);
+            $worker->run($worker->getArg());
             self::fail('worker start callback was not invoked');
         } catch (RuntimeException $exception) {
             self::assertSame('worker-started', $exception->getMessage());
         }
-
-        self::assertSame($worker, $callbackWorker);
-        self::assertSame(1, $infoTable->get('0', 'accepting'));
+        self::assertSame([$worker, 0], $startup);
+        self::assertSame([], $task->status());
     }
 
     public function testShutdownBeforeSocketInitializationIsSafe(): void
