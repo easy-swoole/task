@@ -14,6 +14,8 @@ enum TaskStatus: int
     case ERROR_SOCK_TIMEOUT = -7;
     case ERROR_PACKAGE_TOO_LARGE = -8;
     case ERROR_RESPONSE_TOO_LARGE = -9;
+    case ERROR_TRANSPORT_ERROR = -10;
+    case ERROR_CANCELED = -11;
 
     public function message(): string
     {
@@ -26,6 +28,8 @@ enum TaskStatus: int
             self::ERROR_SOCK_TIMEOUT => 'task sock timeout',
             self::ERROR_PACKAGE_TOO_LARGE => 'task package too large',
             self::ERROR_RESPONSE_TOO_LARGE => 'task response too large',
+            self::ERROR_TRANSPORT_ERROR => 'task transport error',
+            self::ERROR_CANCELED => 'task canceled',
         };
     }
 }

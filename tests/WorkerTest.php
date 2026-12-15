@@ -4,7 +4,6 @@ use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Config;
 use EasySwoole\Task\Package;
 use EasySwoole\Task\Protocol;
-use EasySwoole\Task\TaskStatus;
 use EasySwoole\Task\Worker;
 use PHPUnit\Framework\TestCase;
 use Swoole\Table;
@@ -18,13 +17,6 @@ final class WorkerTest extends TestCase
         $this->worker = (new ReflectionClass(Worker::class))->newInstanceWithoutConstructor();
         $this->setProperty('taskConfig', new Config());
         $this->setProperty('workerIndex', 0);
-    }
-
-    public function testPackageLengthBoundaries(): void
-    {
-        self::assertFalse($this->invoke('isPackageLengthValid', 0));
-        self::assertTrue($this->invoke('isPackageLengthValid', 2 * 1024 * 1024 - 4));
-        self::assertFalse($this->invoke('isPackageLengthValid', 2 * 1024 * 1024 - 3));
     }
 
     public function testPackageTypeAndTaskAreValidated(): void
@@ -55,43 +47,6 @@ final class WorkerTest extends TestCase
         $blocked = clone $allowed;
         $blocked->setTask(new UnregisteredWorkerTaskFixture());
         self::assertFalse($this->invoke('isPackageValid', $blocked));
-    }
-
-    public function testExpirationBoundaries(): void
-    {
-        $expired = new Package();
-        $expired->setExpire(microtime(true) - 1);
-        self::assertTrue($this->invoke('isPackageExpired', $expired));
-
-        $future = new Package();
-        $future->setExpire(microtime(true) + 1);
-        self::assertFalse($this->invoke('isPackageExpired', $future));
-
-        $disabled = new Package();
-        $disabled->setExpire(-1);
-        self::assertFalse($this->invoke('isPackageExpired', $disabled));
-    }
-
-    public function testOversizedSyncReplyReturnsDedicatedStatus(): void
-    {
-        $config = new Config();
-        $config->setMaxPackageSize(Config::MIN_PACKAGE_SIZE);
-        $this->setProperty('taskConfig', $config);
-
-        $encoded = $this->invoke('encodeSuccess', str_repeat('x', 1024), true);
-        $response = Protocol::decodeResponse($encoded);
-
-        self::assertSame(TaskStatus::ERROR_RESPONSE_TOO_LARGE, $response['status']);
-    }
-
-    public function testReplyWithinLimitIsPreserved(): void
-    {
-        $reply = 'ok';
-        $config = $this->getProperty('taskConfig');
-        $encoded = $this->invoke('encodeSuccess', $reply, true);
-        $response = Protocol::decodeResponse($encoded);
-
-        self::assertSame($reply, $response['data']);
     }
 
     public function testHandledTaskExceptionIsCountedAsFailure(): void
@@ -212,11 +167,6 @@ final class WorkerTest extends TestCase
     private function setProperty(string $property, $value): void
     {
         (new ReflectionProperty($this->worker, $property))->setValue($this->worker, $value);
-    }
-
-    private function getProperty(string $property): mixed
-    {
-        return (new ReflectionProperty($this->worker, $property))->getValue($this->worker);
     }
 }
 

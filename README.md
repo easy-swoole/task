@@ -79,16 +79,20 @@ $result = $task->sync(new ExampleTask('sync'));
 
 ## 投递超时
 
-`pushTimeOut` 表示整个任务投递流程的最大等待时间。序列化、连接 Worker、发送任务包和等待投递响应会共享同一个截止时间：
+`pushTimeOut` 是一次调用的总时间预算，包括任务序列化、连接 Worker、发送请求、等待响应和解码结果。
 
 ```php
 $taskId = $task->async(new ExampleTask(), 1.5);
 $result = $task->sync(new ExampleTask(), 3.0);
 ```
 
-异步方法未传入超时时间时使用配置中的默认值；同步方法的默认值为 3 秒。超时时间必须是有限数值，传入 `NAN` 或 `INF` 会抛出 `InvalidArgumentException`；小于等于 `0` 表示不设置投递截止时间和任务过期时间。
+异步方法默认使用配置中的超时时间，同步方法默认为 3 秒。超时时间必须是有限数值，传入 `NAN` 或 `INF` 会抛出 `InvalidArgumentException`。小于等于 `0` 表示不设置投递截止时间和任务过期时间。
 
-> **幂等提醒：** Worker 会在接收任务及真正开始执行前检查过期时间，尚未执行的超时任务会被直接丢弃。但投递超时并不等同于取消任务；任务一旦开始运行，PHP 无法安全地强制中断它，即使调用方已经超时，任务仍可能继续完成。调用方可能重试的写入、扣款、通知等业务必须自行保证幂等性。
+若调用协程在发送前被取消，客户端检测到取消后会停止投递并返回 `ERROR_CANCELED`。请求发出后，取消只会停止调用方等待，Worker 会继续执行已接单的任务。
+
+超时和取消按阶段检查。业务对象的序列化或解码回调可能运行到截止时间之后，客户端会在回调结束时复查预算。若回调内部的协程 I/O 被取消，应及时返回，后续 I/O 可能清除 Swoole 的取消状态。
+
+**重试前先确认业务结果。** 超时、断开连接或取消时，Worker 可能已经执行了任务。对扣款、写入和通知等操作，应使用业务幂等键避免重复执行。
 
 ## Worker 选择与繁忙处理
 
@@ -99,9 +103,9 @@ $result = $task->sync(new ExampleTask(), 3.0);
 - 不使用任务队列。
 - 不会因连接失败、超时或 Worker 竞态繁忙而自动改投其他 Worker。
 - 没有可用 Worker，或者选中的 Worker 在投递期间达到并发上限时，返回 `TaskStatus::ERROR_PROCESS_BUSY`。
-- 连接、发送或接收失败时返回 `TaskStatus::ERROR_SOCK_TIMEOUT`，调用方自行决定是否重试。
+- 连接失败、发送不完整或收到 EOF 时返回 `ERROR_TRANSPORT_ERROR`。等待超时或总预算耗尽时返回 `ERROR_SOCK_TIMEOUT`。
 
-异步投递返回任务 ID 仅表示 Worker 已经接收该任务，不表示任务已经执行完成。
+异步投递成功时，`async()` 返回正整数任务 ID，表示 Worker 已接单，任务可能仍在执行。若成功响应中的 ID 为零、负数或非整数（包括数字字符串），客户端返回 `TaskStatus::ERROR_PROTOCOL_ERROR`。该校验只适用于异步投递，`sync()` 仍可返回负整数、`null` 等业务数据。
 
 ## Worker 退出与任务编码注意事项
 
@@ -198,9 +202,13 @@ if ($result instanceof TaskStatus) {
 | `ERROR_ILLEGAL_PACKAGE` | `-4` | 非法任务包 |
 | `ERROR_TASK_ERROR` | `-5` | 任务执行异常 |
 | `ERROR_PACKAGE_EXPIRE` | `-6` | 任务包已过期 |
-| `ERROR_SOCK_TIMEOUT` | `-7` | Socket 等待超时 |
+| `ERROR_SOCK_TIMEOUT` | `-7` | 投递预算耗尽或 Socket 等待超时 |
 | `ERROR_PACKAGE_TOO_LARGE` | `-8` | 任务包超过大小限制 |
 | `ERROR_RESPONSE_TOO_LARGE` | `-9` | 同步任务返回值超过大小限制 |
+| `ERROR_TRANSPORT_ERROR` | `-10` | 连接失败、发送不完整、等待完整响应时连接断开 |
+| `ERROR_CANCELED` | `-11` | 调用方协程被取消 |
+
+`sync()`、`async()` 的调用方式和已有枚举值保持兼容。升级时，请在穷举 `TaskStatus` 的 `match` 分支中处理新增的两个状态。此前统一归为 `ERROR_SOCK_TIMEOUT` 的通信故障现在会单独返回 `ERROR_TRANSPORT_ERROR`。
 
 协议响应是包含版本号、成功标记、状态码和业务数据的序列化数组。公开 API 对失败状态返回 `TaskStatus` 枚举，业务返回的负整数仍是普通 `int`，两者不会混淆。组件不负责阻止重复投递；需要幂等的任务应由应用层按业务主键处理。
 
@@ -265,7 +273,7 @@ startUpTime Worker 启动时间
 3. 在剩余 Worker 中选择 `running` 最小的一个。
 4. 多个 Worker 负载相同时随机选择。
 
-状态表是负载快照，多个客户端仍可能同时选中同一个 Worker。因此 Worker 收包后还会使用 `Swoole\Table::incr()` 原子增加 `running`，再次检查并发上限。竞态下超过上限的请求直接返回 `ERROR_PROCESS_BUSY`。
+状态表是负载快照，多个客户端仍可能同时选中同一个 Worker。因此 Worker 收包后还会使用 `Swoole\Table::incr()` 原子增加 `running`，再次检查并发上限。竞态下超过上限的请求会先撤回本次计数，再返回 `ERROR_PROCESS_BUSY`。
 
 组件不会排队，也不会自动改投其他 Worker。这样可以避免调用方不知道任务是否已经送达时发生隐式二次执行。
 
@@ -279,15 +287,15 @@ startUpTime Worker 启动时间
 +----------------------+-----------------------+
 ```
 
-客户端和 Worker 都使用 `maxPackageSize` 限制完整帧大小。Worker 会先验证长度头，再接收包体、反序列化、检查包类型、验证 `TaskInterface`，最后执行可选任务注册表校验。
+客户端和 Worker 按序列化数据的字节数加 4 判断帧大小，刚好等于 `maxPackageSize` 时允许传输。Worker 验证长度头后接收包体，反序列化并校验包类型、`TaskInterface` 和可选任务注册表，再检查任务是否过期。
 
 响应使用结构化数组区分状态码和业务结果，因此业务返回负整数时不会被误认为 `TaskStatus`。
 
 ### 同步与异步任务
 
-同步任务在 Worker 中执行完成后，将业务结果序列化并通过原连接返回。返回帧超过 `maxPackageSize` 时返回 `ERROR_RESPONSE_TOO_LARGE`。
+同步任务执行结束时，若已超过截止时间，Worker 跳过结果序列化和回写，按业务执行情况计入 `success` 或 `fail`，并释放并发名额。仍有时间或未设置截止时间时，Worker 将结果序列化一次并通过原连接返回。返回帧超过 `maxPackageSize` 时返回 `ERROR_RESPONSE_TOO_LARGE`。
 
-异步任务在 Worker 获取并发槽位后先返回任务 ID，然后继续在当前 Worker 协程中执行。任务 ID 只表示 Worker 已经接收任务，不表示任务执行成功。
+异步任务分配 ID 后即已接单。Worker 尝试回写 ID，关闭连接，随后在当前协程中执行业务。即使 ID 发送失败，已接单的任务仍会执行。并发名额在业务结束后释放。
 
 任务执行抛出异常时，首先调用任务自己的 `TaskInterface::onException()`：
 
@@ -296,9 +304,9 @@ startUpTime Worker 启动时间
 
 ### 投递截止时间
 
-`pushTimeOut` 会在调用开始时转换为绝对截止时间并写入任务包。序列化、连接、发送和等待响应共享同一个时间预算，每一步都使用剩余时间。
+`pushTimeOut` 在客户端转换为单调时钟截止时间。`Package::expire` 继续传递 Unix 绝对时间，Worker 收包后将剩余时间换算到本进程的单调时钟。非有限的包内截止时间会被判为非法任务包。
 
-Worker 在收到任务后和真正开始执行前都会检查截止时间。尚未执行但已经过期的任务会被拒绝；已经开始执行的任务不会因为客户端超时而被强制取消。
+Worker 在占用并发名额前检查一次过期时间，已过期的任务返回 `ERROR_PACKAGE_EXPIRE`，不会分配任务 ID 或执行业务。同步结果和异步任务 ID 都按剩余预算回写。若序列化期间预算耗尽，Worker 跳过回写。关闭投递超时后，正常响应也不设发送截止时间。协议错误、繁忙等错误帧最多等待 50 毫秒。
 
 ### 优雅退出
 

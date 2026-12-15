@@ -8,6 +8,7 @@ use EasySwoole\Component\Process\AbstractProcess;
 use EasySwoole\Component\Process\Socket\UnixProcessConfig;
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Exception\Exception;
+use EasySwoole\Task\Internal\Deadline;
 use Swoole\Atomic\Long;
 use Swoole\Server;
 use Swoole\Table;
@@ -133,64 +134,64 @@ class Task
         return $socketFile;
     }
 
-    private function sendAndRecv(Package $package,float|null $pushTimeOut = null): mixed
+    private function sendAndRecv(Package $package, ?float $pushTimeOut = null): mixed
     {
-        if($pushTimeOut === null){
-            $pushTimeOut = $this->config->getPushTimeOut();
+        $deadline = Deadline::after($pushTimeOut ?? $this->config->getPushTimeOut());
+        $package->setExpire($deadline->expire());
+        if (UnixClient::isCanceled()) {
+            return TaskStatus::ERROR_CANCELED;
         }
-        // 调用级参数也必须校验，避免 NAN 被误判为禁用超时，或把 INF 传给 Swoole Socket。
-        if (!is_finite($pushTimeOut)) {
-            throw new \InvalidArgumentException('push timeout must be finite');
-        }
-        // 序列化、连接、发送和接收共享同一个截止时间，避免各阶段重复消耗完整超时时间。
-        $deadline = $pushTimeOut > 0 ? microtime(true) + $pushTimeOut : null;
-        $package->setExpire($deadline ?? -1);
+
         try {
             $payload = Protocol::encode($package);
         } catch (\Throwable $throwable) {
-            throw new \InvalidArgumentException('task package must be serializable', 0, $throwable);
+            return $this->interruption($deadline)
+                ?? throw new \InvalidArgumentException('task package must be serializable', 0, $throwable);
         }
-        $packet = Protocol::pack($payload);
-        // maxPackageSize 统一表示完整帧大小，包含 4 字节长度头。
-        if (strlen($packet) > $this->config->getMaxPackageSize()) {
+        // 业务的序列化回调可能让出协程。
+        $interrupted = $this->interruption($deadline);
+        if ($interrupted !== null) {
+            return $interrupted;
+        }
+        $maxSize = $this->config->getMaxPackageSize();
+        if (strlen($payload) + 4 > $maxSize) {
             return TaskStatus::ERROR_PACKAGE_TOO_LARGE;
         }
-        if ($this->isPushTimedOut($deadline)) {
-            return TaskStatus::ERROR_SOCK_TIMEOUT;
-        }
-
         $workerId = $this->selectIdleWorkerId();
         if ($workerId === null) {
             return TaskStatus::ERROR_PROCESS_BUSY;
         }
 
-        // 只向选中的最空闲 Worker 投递一次；任何失败都直接返回，避免隐式二次执行。
-        $client = new UnixClient(
-            $this->idToUnixName($workerId),
-            $this->getConfig()->getMaxPackageSize(),
-            $this->remainingPushTime($deadline)
-        );
-        if (!$client->isConnected()) {
-            $client->close();
-            return TaskStatus::ERROR_SOCK_TIMEOUT;
-        }
-        $sentLength = $client->send($packet, $this->remainingPushTime($deadline));
-        if ($sentLength !== strlen($packet)) {
-            $client->close();
-            return TaskStatus::ERROR_SOCK_TIMEOUT;
-        }
-        $ret = $client->recv($this->remainingPushTime($deadline));
-        $client->close();
-        if (empty($ret) || $this->isPushTimedOut($deadline)) {
-            return TaskStatus::ERROR_SOCK_TIMEOUT;
-        }
-        try {
-            $response = Protocol::decodeResponse(Protocol::unpack($ret));
-        } catch (\Throwable) {
-            return TaskStatus::ERROR_PROTOCOL_ERROR;
+        $packet = Protocol::pack($payload);
+        unset($payload);
+        $reply = UnixClient::request($this->idToUnixName($workerId), $maxSize, $packet, $deadline);
+        unset($packet);
+        if ($reply instanceof TaskStatus) {
+            return $reply;
         }
 
-        return $response['status'] ?? $response['data'];
+        try {
+            $response = Protocol::decodeResponse(Protocol::unpack($reply));
+        } catch (\Throwable) {
+            return $this->interruption($deadline) ?? TaskStatus::ERROR_PROTOCOL_ERROR;
+        }
+        $status = $this->interruption($deadline) ?? $response['status'];
+        if ($status !== null) {
+            return $status;
+        }
+        $data = $response['data'];
+        if ($package->getType() === Package::ASYNC && (!is_int($data) || $data <= 0)) {
+            return TaskStatus::ERROR_PROTOCOL_ERROR;
+        }
+        return $data;
+    }
+
+    private function interruption(Deadline $deadline): ?TaskStatus
+    {
+        if (UnixClient::isCanceled()) {
+            return TaskStatus::ERROR_CANCELED;
+        }
+        return $deadline->isExpired() ? TaskStatus::ERROR_SOCK_TIMEOUT : null;
     }
 
     private function selectIdleWorkerId(): ?int
@@ -225,18 +226,4 @@ class Task
         // 相同负载时随机选择，避免所有请求长期集中到编号最小的 Worker。
         return $workerIds[array_rand($workerIds)];
     }
-
-    private function isPushTimedOut(?float $deadline): bool
-    {
-        return $deadline !== null && microtime(true) >= $deadline;
-    }
-
-    private function remainingPushTime(?float $deadline): float
-    {
-        if ($deadline === null) {
-            return -1.0;
-        }
-        return max(0.0, $deadline - microtime(true));
-    }
-
 }

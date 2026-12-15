@@ -1,10 +1,16 @@
 <?php
 
 use EasySwoole\Task\Config;
+use EasySwoole\Task\Internal\Deadline;
+use EasySwoole\Task\Protocol;
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Task;
 use EasySwoole\Task\TaskStatus;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
+use Swoole\Coroutine;
+use Swoole\Coroutine\Socket;
 use Swoole\Table;
 
 final class LargeTaskFixture implements TaskInterface
@@ -95,20 +101,114 @@ final class TaskTest extends TestCase
         (new Task())->sync(new UnserializableTaskFixture());
     }
 
-    public function testPushDeadlineUsesRemainingTime(): void
+    public function testExpiredAndDisabledDeadlinesAreDistinct(): void
     {
-        $task = new Task();
-        $remaining = new ReflectionMethod($task, 'remainingPushTime');
-        $timedOut = new ReflectionMethod($task, 'isPushTimedOut');
+        $expired = Deadline::fromExpire(microtime(true) - 0.0001);
+        self::assertTrue($expired->isExpired());
+        self::assertSame(0.0, $expired->remaining());
 
-        self::assertSame(-1.0, $remaining->invoke($task, null));
-        self::assertFalse($timedOut->invoke($task, null));
-        self::assertSame(0.0, $remaining->invoke($task, microtime(true) - 1));
-        self::assertTrue($timedOut->invoke($task, microtime(true) - 1));
+        $disabled = Deadline::fromExpire(Deadline::after(0)->expire());
+        self::assertFalse($disabled->isExpired());
+        self::assertSame(-1.0, $disabled->remaining());
 
-        $future = microtime(true) + 1;
-        self::assertGreaterThan(0.0, $remaining->invoke($task, $future));
-        self::assertFalse($timedOut->invoke($task, $future));
+        $future = Deadline::fromExpire(Deadline::after(1)->expire());
+        self::assertGreaterThan(0.0, $future->remaining());
+        self::assertLessThanOrEqual(1.0, $future->remaining());
+    }
+
+    private function createTaskWithSocketPath(): array
+    {
+        $config = new Config();
+        $config->setWorkerNum(1);
+        $config->setTempDir('/tmp');
+        $config->setServerName('task-test-' . bin2hex(random_bytes(6)));
+        $task = new Task($config);
+        $path = $task->__initProcess()[0]->getConfig()->getSocketFile();
+        $this->taskTable($task)->set('0', ['accepting' => 1]);
+        return [$task, $path];
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testOnlyAsyncSuccessRequiresAPositiveIntegerId(): void
+    {
+        [$task, $path] = $this->createTaskWithSocketPath();
+        $invalidIds = [0, -1, '42', 1.5, true, false, [], null];
+        $results = [];
+        Coroutine\run(static function () use ($task, $path, $invalidIds, &$results): void {
+            $server = new Socket(AF_UNIX, SOCK_STREAM, 0);
+            $server->bind($path);
+            $server->listen();
+            try {
+                $respond = static function (string $reply) use ($server): void {
+                    Coroutine::create(static function () use ($server, $reply): void {
+                        $peer = $server->accept(1);
+                        $length = Protocol::packDataLength($peer->recvAll(4, 1));
+                        $peer->recvAll($length, 1);
+                        $peer->sendAll(Protocol::pack($reply), 1);
+                        $peer->close();
+                    });
+                };
+                foreach ([...$invalidIds, 42] as $id) {
+                    $respond(Protocol::encodeSuccess($id));
+                    $results[] = $task->async(new LargeTaskFixture());
+                }
+                $respond(Protocol::encodeStatus(TaskStatus::ERROR_PROCESS_BUSY));
+                $results[] = $task->async(new LargeTaskFixture());
+                $respond(Protocol::encodeSuccess(-1));
+                $results[] = $task->sync(new LargeTaskFixture());
+            } finally {
+                $server->close();
+            }
+        });
+        self::assertSame([
+            ...array_fill(0, count($invalidIds), TaskStatus::ERROR_PROTOCOL_ERROR),
+            42, TaskStatus::ERROR_PROCESS_BUSY, -1,
+        ], $results);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testTransportFailureProtocolErrorAndTimeoutAreDistinct(): void
+    {
+        [$task, $path] = $this->createTaskWithSocketPath();
+        $results = [];
+        Coroutine\run(static function () use ($task, $path, &$results): void {
+            // 状态表已有记录，监听端尚未建立。
+            $results[] = $task->sync(new LargeTaskFixture());
+            $server = new Socket(AF_UNIX, SOCK_STREAM, 0);
+            $server->bind($path);
+            $server->listen();
+            try {
+                Coroutine::create(static function () use ($server): void {
+                    foreach (['eof', 'invalid', 'timeout'] as $mode) {
+                        $peer = $server->accept(1);
+                        try {
+                            $length = Protocol::packDataLength($peer->recvAll(4, 1));
+                            $peer->recvAll($length, 1);
+                            if ($mode === 'invalid') {
+                                $peer->sendAll(Protocol::pack('broken'), 1);
+                            } elseif ($mode === 'timeout') {
+                                Coroutine::sleep(0.2);
+                            }
+                        } finally {
+                            $peer->close();
+                        }
+                    }
+                });
+                $results[] = $task->sync(new LargeTaskFixture());
+                $results[] = $task->sync(new LargeTaskFixture());
+                $results[] = $task->sync(new LargeTaskFixture(), 0.05);
+            } finally {
+                $server->close();
+            }
+        });
+        self::assertSame([
+            TaskStatus::ERROR_TRANSPORT_ERROR,
+            TaskStatus::ERROR_TRANSPORT_ERROR,
+            TaskStatus::ERROR_PROTOCOL_ERROR,
+            TaskStatus::ERROR_SOCK_TIMEOUT,
+        ], $results);
     }
 
     public function testLeastLoadedWorkerIsSelectedFromSharedTable(): void

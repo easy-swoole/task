@@ -2,6 +2,8 @@
 
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Config;
+use EasySwoole\Task\Package;
+use EasySwoole\Task\Protocol;
 use EasySwoole\Task\Task;
 use EasySwoole\Task\TaskStatus;
 use EasySwoole\Task\Worker;
@@ -10,6 +12,7 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
 use Swoole\Atomic;
 use Swoole\Coroutine;
+use Swoole\Coroutine\Socket;
 use Swoole\Process;
 
 final class LifecycleTask implements TaskInterface
@@ -36,6 +39,83 @@ final class LifecycleTask implements TaskInterface
     public function onException(Throwable $throwable, int $taskId, int $workerIndex): mixed
     {
         throw $throwable;
+    }
+}
+
+final class DeliveryTask implements TaskInterface
+{
+    public function __construct(
+        private int $responseBytes = 0,
+        private float $serializeDelay = 0,
+        private float $decodeDelay = 0
+    ) {
+    }
+
+    public function __serialize(): array
+    {
+        if ($this->serializeDelay > 0) {
+            Coroutine::sleep($this->serializeDelay);
+        }
+        return ['responseBytes' => $this->responseBytes, 'decodeDelay' => $this->decodeDelay];
+    }
+
+    public function run(int $taskId, int $workerIndex): mixed
+    {
+        return $this->decodeDelay > 0
+            ? new DelayedResult($this->decodeDelay)
+            : str_repeat('x', $this->responseBytes);
+    }
+
+    public function onException(Throwable $throwable, int $taskId, int $workerIndex): mixed
+    {
+        throw $throwable;
+    }
+}
+
+final class DelayedResult
+{
+    public static bool $decoding = false;
+
+    public function __construct(private float $delay)
+    {
+    }
+
+    public function __wakeup(): void
+    {
+        self::$decoding = true;
+        Coroutine::sleep($this->delay);
+    }
+}
+
+final class TrackedReply
+{
+    public static Atomic $serializations;
+
+    public function __serialize(): array
+    {
+        self::$serializations->add();
+        return [];
+    }
+}
+
+final class LateReplyTask implements TaskInterface
+{
+    public function __construct(private bool $fail = false)
+    {
+    }
+
+    public function run(int $taskId, int $workerIndex): TrackedReply
+    {
+        Coroutine::sleep(0.3);
+        if ($this->fail) {
+            throw new RuntimeException('task failed');
+        }
+        return new TrackedReply();
+    }
+
+    public function onException(Throwable $throwable, int $taskId, int $workerIndex): TrackedReply
+    {
+        return new TrackedReply();
     }
 }
 
@@ -245,5 +325,230 @@ final class WorkerLifecycleTest extends TestCase
         self::assertSame([$this->path], glob($this->directory . '/*.sock'));
         Process::kill($this->pid, SIGTERM);
         $this->awaitExit();
+    }
+
+    private function startSingleSlotWorker(): void
+    {
+        $this->task->getConfig()->setMaxRunningNum(1);
+        LifecycleTask::$gate = new Atomic();
+        $this->start();
+        $this->waitFor(fn () => ($this->task->status()[0]['accepting'] ?? 0) === 1);
+    }
+
+    private function sendPackage(TaskInterface $task, int $type, float $timeout): Socket
+    {
+        $package = new Package();
+        $package->setTask($task);
+        $package->setType($type);
+        $package->setExpire(microtime(true) + $timeout);
+        return $this->sendPacket(Protocol::pack(Protocol::encode($package)));
+    }
+
+    private function sendPacket(string $packet): Socket
+    {
+        $socket = new Socket(AF_UNIX, SOCK_STREAM, 0);
+        $socket->connect($this->path, 0, 1);
+        $socket->sendAll($packet, 1);
+        return $socket;
+    }
+
+    private function readResponse(Socket $socket): array
+    {
+        $length = Protocol::packDataLength($socket->recvAll(4, 1));
+        return Protocol::decodeResponse($socket->recvAll($length, 1));
+    }
+
+    public function testCancellationBeforeSendSkipsBusiness(): void
+    {
+        $this->startSingleSlotWorker();
+        Coroutine\run(function () use (&$canceled, &$result): void {
+            $id = Coroutine::create(function () use (&$result): void {
+                $result = $this->task->sync(new DeliveryTask(serializeDelay: 0.3));
+            });
+            $canceled = Coroutine::cancel($id);
+        });
+        self::assertTrue($canceled);
+        self::assertSame(0, $this->task->status()[0]['success']);
+        self::assertSame(TaskStatus::ERROR_CANCELED, $result);
+    }
+
+    public function testCancellationAfterAdmissionKeepsSlotUntilBusinessCompletes(): void
+    {
+        $this->startSingleSlotWorker();
+        Coroutine\run(function () use (&$result, &$canceled, &$busy): void {
+            $id = Coroutine::create(function () use (&$result): void {
+                $result = $this->task->sync(new LifecycleTask(true), 0);
+            });
+            $end = microtime(true) + 2;
+            while (LifecycleTask::$gate->get() !== 1 && microtime(true) < $end) {
+                Coroutine::sleep(0.005);
+            }
+            $canceled = Coroutine::cancel($id);
+            $busy = $this->task->sync(new LifecycleTask());
+            LifecycleTask::$gate->set(2);
+        });
+        $this->waitFor(fn () => $this->task->status()[0]['running'] === 0);
+        self::assertTrue($canceled);
+        self::assertSame(TaskStatus::ERROR_CANCELED, $result);
+        self::assertSame(TaskStatus::ERROR_PROCESS_BUSY, $busy);
+        self::assertSame(3, LifecycleTask::$gate->get());
+        self::assertSame(1, $this->task->status()[0]['success']);
+    }
+
+    public function testSerializationAndDecodeShareOneBudget(): void
+    {
+        $this->startSingleSlotWorker();
+        Coroutine\run(function () use (&$results): void {
+            $results[] = $this->task->sync(new DeliveryTask(serializeDelay: 0.06), 0.01);
+            $results[] = $this->task->sync(new DeliveryTask(serializeDelay: 0.1, decodeDelay: 0.15), 0.2);
+            $results[] = $this->task->sync(new DeliveryTask(decodeDelay: 0.05), 0);
+            $results[] = $this->task->sync(new DeliveryTask(3), -1);
+        });
+        self::assertSame(TaskStatus::ERROR_SOCK_TIMEOUT, $results[0]);
+        self::assertSame(TaskStatus::ERROR_SOCK_TIMEOUT, $results[1]);
+        self::assertInstanceOf(DelayedResult::class, $results[2]);
+        self::assertSame('xxx', $results[3]);
+        self::assertSame(3, $this->task->status()[0]['success']);
+    }
+
+    public function testCancelDuringResultDecodeDiscardsResult(): void
+    {
+        $this->startSingleSlotWorker();
+        Coroutine\run(function () use (&$result, &$canceled): void {
+            $id = Coroutine::create(function () use (&$result): void {
+                $result = $this->task->sync(new DeliveryTask(decodeDelay: 0.3));
+            });
+            $end = microtime(true) + 2;
+            while (!DelayedResult::$decoding && microtime(true) < $end) {
+                Coroutine::sleep(0.005);
+            }
+            $canceled = Coroutine::cancel($id);
+        });
+        self::assertTrue(DelayedResult::$decoding);
+        self::assertTrue($canceled);
+        self::assertSame(TaskStatus::ERROR_CANCELED, $result);
+        self::assertSame(1, $this->task->status()[0]['success']);
+    }
+
+    public function testExpiredSyncReplySkipsSerializationAndReleasesSlot(): void
+    {
+        TrackedReply::$serializations = new Atomic();
+        $this->startSingleSlotWorker();
+        foreach ([false, true] as $fail) {
+            Coroutine\run(function () use ($fail, &$result): void {
+                $result = $this->task->sync(new LateReplyTask($fail), 0.15);
+            });
+            self::assertSame(TaskStatus::ERROR_SOCK_TIMEOUT, $result);
+            $this->waitFor(fn () => $this->task->status()[0]['running'] === 0);
+        }
+        self::assertSame(1, $this->task->status()[0]['success']);
+        self::assertSame(1, $this->task->status()[0]['fail']);
+        self::assertSame(0, TrackedReply::$serializations->get());
+
+        Coroutine\run(function () use (&$next): void {
+            $next = $this->task->sync(new LateReplyTask(), 0);
+        });
+        self::assertInstanceOf(TrackedReply::class, $next);
+        self::assertSame(1, TrackedReply::$serializations->get());
+    }
+
+    public function testSlowReaderReleasesSlotBeforeDisconnecting(): void
+    {
+        $this->startSingleSlotWorker();
+        Coroutine\run(function () use (&$running, &$next): void {
+            $socket = $this->sendPackage(new DeliveryTask(1800000), Package::SYNC, 0.1);
+            try {
+                // 保持连接且不读响应，直到下一次投递完成。
+                Coroutine::sleep(0.35);
+                $running = $this->task->status()[0]['running'];
+                $next = $this->task->sync(new DeliveryTask(2));
+            } finally {
+                $socket->close();
+            }
+        });
+        self::assertSame(0, $running);
+        self::assertSame('xx', $next);
+        self::assertSame(2, $this->task->status()[0]['success']);
+    }
+
+    public function testAsyncAckClosesConnectionAndConcurrentRejectionReleasesOnlyItsSlot(): void
+    {
+        $this->startSingleSlotWorker();
+        Coroutine\run(function () use (&$ack, &$eof, &$busy, &$running): void {
+            $socket = $this->sendPackage(new LifecycleTask(true), Package::ASYNC, 1);
+            try {
+                $ack = $this->readResponse($socket);
+                $eof = $socket->recv(1, 0.2);
+                // 绕过客户端的负载快照，模拟两个调用方同时选中同一个 Worker。
+                $other = $this->sendPackage(new LifecycleTask(), Package::SYNC, 1);
+                $busy = $this->readResponse($other);
+                $other->close();
+                $running = $this->task->status()[0]['running'];
+            } finally {
+                LifecycleTask::$gate->set(2);
+                $socket->close();
+            }
+        });
+        $this->waitFor(fn () => $this->task->status()[0]['running'] === 0);
+        self::assertIsInt($ack['data']);
+        self::assertSame('', $eof);
+        self::assertSame(TaskStatus::ERROR_PROCESS_BUSY, $busy['status']);
+        self::assertSame(1, $running);
+        self::assertSame(1, $this->task->status()[0]['success']);
+    }
+
+    public function testResponseSizeIncludesHeaderAndOversizeDoesNotFailBusiness(): void
+    {
+        $value = str_repeat('x', 600);
+        $this->task->getConfig()->setMaxPackageSize(strlen(Protocol::encodeSuccess($value)) + 4);
+        $this->startSingleSlotWorker();
+        Coroutine\run(function () use (&$results): void {
+            foreach ([600, 601, 3000000] as $size) {
+                $results[] = $this->task->sync(new DeliveryTask($size));
+            }
+        });
+        self::assertSame([$value, TaskStatus::ERROR_RESPONSE_TOO_LARGE, TaskStatus::ERROR_RESPONSE_TOO_LARGE], $results);
+        self::assertSame(3, $this->task->status()[0]['success']);
+        self::assertSame(0, $this->task->status()[0]['fail']);
+    }
+
+    public function testInvalidFramesAndExpiredTasksNeverEnterBusiness(): void
+    {
+        $this->task->getConfig()->setMaxPackageSize(1024);
+        $this->startSingleSlotWorker();
+        $results = [];
+        Coroutine\run(function () use (&$results): void {
+            // 临界长度可以进入反序列化，超出一字节仅需发送包头即可被拒绝。
+            foreach ([pack('N', 0), Protocol::pack(str_repeat('x', 1020)), pack('N', 1021)] as $packet) {
+                $socket = $this->sendPacket($packet);
+                $results[] = $this->readResponse($socket)['status'];
+                $socket->close();
+            }
+            foreach ([
+                [Package::SYNC, -1],
+                [Package::ASYNC, -1],
+                [Package::SYNC, NAN],
+                [Package::SYNC, INF],
+            ] as [$type, $offset]) {
+                $socket = $this->sendPackage(new LifecycleTask(), $type, $offset);
+                $results[] = $this->readResponse($socket)['status'];
+                $socket->close();
+            }
+        });
+        self::assertSame([
+            TaskStatus::ERROR_PROTOCOL_ERROR,
+            TaskStatus::ERROR_ILLEGAL_PACKAGE,
+            TaskStatus::ERROR_PACKAGE_TOO_LARGE,
+            TaskStatus::ERROR_PACKAGE_EXPIRE,
+            TaskStatus::ERROR_PACKAGE_EXPIRE,
+            TaskStatus::ERROR_ILLEGAL_PACKAGE,
+            TaskStatus::ERROR_ILLEGAL_PACKAGE,
+        ], $results);
+        self::assertSame(0, $this->task->status()[0]['success']);
+        self::assertSame(0, $this->task->status()[0]['running']);
+        Coroutine\run(function () use (&$id): void {
+            $id = $this->task->async(new LifecycleTask());
+        });
+        self::assertSame(1, $id);
     }
 }
