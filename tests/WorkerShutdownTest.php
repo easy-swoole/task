@@ -3,7 +3,7 @@
 use EasySwoole\Task\Config;
 use EasySwoole\Task\Task;
 use EasySwoole\Task\Worker;
-use EasySwoole\Component\Process\Socket\UnixProcessConfig;
+use EasySwoole\Process\Socket\UnixProcessConfig;
 use PHPUnit\Framework\TestCase;
 use Swoole\Process;
 use Swoole\Table;
@@ -16,14 +16,14 @@ final class WorkerShutdownTest extends TestCase
         $config->setWorkerNum(1);
         $config->setTempDir('/tmp');
         $task = new Task($config);
-        $worker = $task->__initProcess()[0];
+        $worker = $task->createProcesses()[0];
         $config->setOnWorkerStart(static function (Worker $startedWorker) use ($task, &$startup): void {
             $startup = [$startedWorker, $task->status()[0]['accepting']];
             throw new RuntimeException('worker-started');
         });
 
         try {
-            $worker->run($worker->getArg());
+            $worker->run($worker->getConfig()->getArg());
             self::fail('worker start callback was not invoked');
         } catch (RuntimeException $exception) {
             self::assertSame('worker-started', $exception->getMessage());
@@ -34,11 +34,11 @@ final class WorkerShutdownTest extends TestCase
 
     public function testShutdownBeforeSocketInitializationIsSafe(): void
     {
-        $config = new UnixProcessConfig();
-        $config->setSocketFile('/tmp/es-task-not-started-' . getmypid() . '.sock');
+        $config = new UnixProcessConfig('/tmp/es-task-not-started-' . getmypid() . '.sock');
         $worker = new Worker($config);
 
         // 模拟子进程刚启动、socketServer 尚未初始化时收到 SIGTERM。
+        $worker->onShutDown();
         $worker->onShutDown();
 
         $property = new ReflectionProperty($worker, 'isShutDown');
@@ -47,8 +47,7 @@ final class WorkerShutdownTest extends TestCase
 
     public function testBusyWorkerStopsAcceptingBeforeItsStatusRowIsRemoved(): void
     {
-        $config = new UnixProcessConfig();
-        $config->setSocketFile('/tmp/es-task-draining-' . getmypid() . '.sock');
+        $config = new UnixProcessConfig('/tmp/es-task-draining-' . getmypid() . '.sock');
         $worker = new Worker($config);
         $table = new Table(1);
         $table->column('accepting', Table::TYPE_INT, 1);
@@ -75,8 +74,8 @@ final class WorkerShutdownTest extends TestCase
         $config->setServerName('ShutdownTest' . bin2hex(random_bytes(3)));
         $config->setTempDir($tempDir);
         $task = new Task($config);
-        $worker = $task->__initProcess()[0];
-        $pid = $worker->getProcess()->start();
+        $worker = $task->createProcesses()[0];
+        $pid = $worker->getSwooleProcess()->start();
         $socketFile = $tempDir . '/' . $config->getServerName() . '.TaskWorker.0.sock';
 
         try {

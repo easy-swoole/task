@@ -2,6 +2,7 @@
 
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Config;
+use EasySwoole\Task\Internal\Deadline;
 use EasySwoole\Task\Package;
 use EasySwoole\Task\Protocol;
 use EasySwoole\Task\Worker;
@@ -91,13 +92,32 @@ final class WorkerTest extends TestCase
         SerializableReplyFixture::$serializeCount = 0;
         $package = new Package();
         $package->setTask(new ReplyTaskFixture());
-        $encoded = $this->invoke('runTask', $package, 1, true);
+        $encoded = $this->invoke('runTask', $package, 1, Deadline::after(0));
 
         self::assertSame(1, SerializableReplyFixture::$serializeCount);
         self::assertInstanceOf(
             SerializableReplyFixture::class,
             Protocol::decodeResponse($encoded)['data']
         );
+        self::assertSame(1, $table->get('0', 'success'));
+    }
+
+    public function testSyncReplyUsesDeadlineCapturedAtAdmission(): void
+    {
+        $table = new Table(1);
+        $table->column('success', Table::TYPE_INT, 8);
+        $table->create();
+        $table->set('0', ['success' => 0]);
+        $this->setProperty('infoTable', $table);
+
+        SerializableReplyFixture::$serializeCount = 0;
+        $package = new Package();
+        $package->setTask(new ReplyTaskFixture());
+        $deadline = Deadline::fromExpire(microtime(true) - 1);
+        // 即使包内的时间戳变为未来时间，也不能重置已经耗尽的预算。
+        $package->setExpire(microtime(true) + 60);
+        self::assertNull($this->invoke('runTask', $package, 1, $deadline));
+        self::assertSame(0, SerializableReplyFixture::$serializeCount);
         self::assertSame(1, $table->get('0', 'success'));
     }
 

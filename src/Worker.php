@@ -4,7 +4,7 @@
 namespace EasySwoole\Task;
 
 
-use EasySwoole\Component\Process\Socket\AbstractUnixProcess;
+use EasySwoole\Process\Socket\AbstractUnixProcess;
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Internal\Deadline;
 use Swoole\Atomic\Long;
@@ -26,7 +26,7 @@ class Worker extends AbstractUnixProcess
      * @var Config
      */
     protected Config $taskConfig;
-    private ?int $previousUmask = null;
+    private bool $isShutDown = false;
 
     public function run($arg): void
     {
@@ -40,7 +40,7 @@ class Worker extends AbstractUnixProcess
             'running' => 0,
             'success' => 0,
             'fail' => 0,
-            'pid' => $this->getProcess()->pid,
+            'pid' => getmypid(),
             'startUpTime' => time(),
         ]);
 
@@ -53,33 +53,36 @@ class Worker extends AbstractUnixProcess
                 return;
             }
 
-            // Component 会在绑定前清理已有路径，只允许替换 Socket。
-            $path = $this->getConfig()->getSocketFile();
-            clearstatcache(true, $path);
-            if (is_link($path) || (file_exists($path) && filetype($path) !== 'socket')) {
-                throw new \RuntimeException("Refusing to replace non-socket file {$path}");
+            // Process 在 run() 返回后才进入接收循环。
+            $previousUmask = umask(0177);
+            try {
+                parent::run($arg);
+            } finally {
+                umask($previousUmask);
             }
-            $this->previousUmask = umask(0177);
-            parent::run($arg);
-        } finally {
-            $this->restoreUmask();
+        } catch (\Throwable $error) {
             $this->offline();
+            throw $error;
         }
     }
 
     protected function onListenReady(): void
     {
-        $this->restoreUmask();
-        if (!$this->isShutDown) {
-            $this->infoTable->set($this->workerIndex, ['accepting' => 1]);
+        if ($this->isShutDown) {
+            // 停止信号可能在绑定期间到达，关闭随后才创建完成的监听。
+            parent::onShutDown();
+            return;
         }
+        $this->infoTable->set($this->workerIndex, ['accepting' => 1]);
     }
 
-    private function restoreUmask(): void
+    protected function acceptLoop(bool $asyncCallback): void
     {
-        if ($this->previousUmask !== null) {
-            umask($this->previousUmask);
-            $this->previousUmask = null;
+        try {
+            parent::acceptLoop($asyncCallback);
+        } finally {
+            // 监听退出后停止接单，已接单任务继续持有业务名额直到执行结束。
+            $this->onShutDown();
         }
     }
 
@@ -169,7 +172,7 @@ class Worker extends AbstractUnixProcess
         }
 
         try {
-            $encoded = $this->runTask($package, $taskId, true);
+            $encoded = $this->runTask($package, $taskId, $deadline);
         } catch (\Throwable $exception) {
             $this->sendResponse($socket, TaskStatus::ERROR_TASK_ERROR, $deadline);
             throw $exception;
@@ -229,16 +232,15 @@ class Worker extends AbstractUnixProcess
 
     protected function onException(\Throwable $throwable, ...$args): void
     {
-        if(is_callable($this->taskConfig->getOnException())){
+        if (isset($this->taskConfig) && is_callable($this->taskConfig->getOnException())) {
             call_user_func($this->taskConfig->getOnException(),$throwable,$this->workerIndex);
         }else{
             throw $throwable;
         }
     }
 
-    protected function runTask(Package $package, int $taskId, bool $encodeReply = false): mixed
+    protected function runTask(Package $package, int $taskId, ?Deadline $deadline = null): mixed
     {
-        $deadline = $encodeReply ? Deadline::fromExpire($package->getExpire()) : null;
         $counter = 'success';
         try {
             $task = $package->getTask();
@@ -267,6 +269,10 @@ class Worker extends AbstractUnixProcess
 
     public function onShutDown(): void
     {
+        if ($this->isShutDown) {
+            return;
+        }
+        $this->isShutDown = true;
         $this->offline();
         parent::onShutDown();
     }

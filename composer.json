@@ -15,9 +15,9 @@
         "test": "phpunit"
     },
     "require": {
-        "php": ">=8.1",
-        "ext-swoole": ">=5.1",
-        "easyswoole/component": "^2.5.8",
+        "php": "^8.2",
+        "ext-swoole": ">=6.2.0",
+        "easyswoole/process": "^1.0.3",
         "easyswoole/spl": "^2.0"
     },
     "require-dev": {

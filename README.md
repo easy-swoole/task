@@ -1,12 +1,14 @@
 # EasySwoole Task
 
-基于 EasySwoole 自定义进程和 Unix Socket 实现的任务组件，支持同步与异步投递、按负载选择 Worker、并发限制、任务过期控制和运行状态统计。
+基于 EasySwoole Process 和 Unix Socket 实现的任务组件，支持同步与异步投递、按负载选择 Worker、并发限制、任务过期控制和运行状态统计。
+
+`Task::status()` 提供接单状态、并发数和任务统计。`ProcessRegistry` 提供进程心跳、内存和启动代次。
 
 ## 环境要求
 
-- PHP 8.1+
-- Swoole 5.1+
-- `easyswoole/component` `^2.5.8`
+- PHP 8.2+
+- Swoole 6.2.0+
+- `easyswoole/process` `^1.0.3`
 
 ## 安装
 
@@ -60,22 +62,106 @@ $task->async(new ExampleTask('EasySwoole'));
 
 ## 基本使用
 
+以下示例使用前文定义的 `ExampleTask`，假设该类已配置自动加载。在 Server 启动前调用 `attachToServer()`，在请求协程中投递任务。
+
 ```php
 <?php
 
 use EasySwoole\Task\Task;
+use Swoole\Http\Server;
 
+require __DIR__ . '/vendor/autoload.php';
+
+$server = new Server('127.0.0.1', 9501);
 $task = new Task();
 $task->attachToServer($server);
 
-// 异步投递，成功返回任务 ID；失败时返回 TaskStatus 枚举
-$taskId = $task->async(new ExampleTask('async'));
-
-// 同步投递，等待并返回任务执行结果
-$result = $task->sync(new ExampleTask('sync'));
+$server->on('Request', static function ($request, $response) use ($task): void {
+    $taskId = $task->async(new ExampleTask('async'));
+    $result = $task->sync(new ExampleTask('sync'));
+    $response->end(json_encode(['taskId' => $taskId, 'result' => $result]));
+});
+$server->start();
 ```
 
-`Task` 实例只能附加到一个 Swoole Server 一次，并且必须在 Server 启动前调用 `attachToServer()`。
+每个 `Task` 实例只能挂载一次。`attachToServer()` 会先保存注册器，再逐个挂载 Worker。即使中途失败，也不能对同一实例重复挂载，以免重复登记已经添加的进程。
+
+挂载后可以通过注册器查看 Task Worker 的心跳、内存和启动代次。
+
+```php
+$registry = $task->getProcessRegistry();
+$processes = $registry->getProcessInfoList();
+```
+
+实际记录在 Worker 启动后出现。注册器必须在 Server fork 前创建，并由查询进程继承同一实例。
+
+## 与其他进程共用注册器
+
+使用 `createProcesses()` 取得 Task Worker，把它们放入应用创建的同一个注册器，再统一挂载。
+
+```php
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Task\Task;
+
+$registry = new ProcessRegistry();
+$task = new Task();
+
+foreach ($task->createProcesses() as $worker) {
+    $registry->addProcess($worker);
+}
+// 在这里继续登记应用的其他自定义进程。
+$registry->attachToServer($server);
+$server->start();
+```
+
+此流程由应用持有注册器并负责挂载，进程信息通过 `$registry` 查询。`Task::getProcessRegistry()` 在此流程返回 `null`，该方法仅返回 `Task::attachToServer()` 创建的注册器。
+
+每次 `createProcesses()` 创建一组新的 Worker。配置应在创建前完成，同一组任务的 Socket 路径由一批运行中的 Worker 独占。Worker 的进程 ID 为 `<serverName>.TaskWorker.<编号>`，长度受 Process 组件的 63 字节限制；同一注册器中 ID 唯一。
+
+## 独立启动 Task Worker
+
+独立命令行父进程可以用 `ProcessSupervisor` 启动和回收 Worker。
+
+```php
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Process\ProcessSupervisor;
+use EasySwoole\Task\Config;
+use EasySwoole\Task\Task;
+
+require __DIR__ . '/vendor/autoload.php';
+
+$config = new Config();
+$config->setTempDir('/tmp');
+$config->setServerName('TaskDemo');
+$task = new Task($config);
+$registry = new ProcessRegistry();
+foreach ($task->createProcesses() as $worker) {
+    $registry->addProcess($worker);
+}
+$supervisor = new ProcessSupervisor($registry);
+$supervisor->start();
+
+try {
+    $deadline = microtime(true) + 5;
+    while (!array_filter($task->status(), static fn (array $worker) => $worker['accepting'] === 1)) {
+        if (microtime(true) >= $deadline) {
+            throw new RuntimeException('Task Worker 启动超时');
+        }
+        usleep(10_000);
+    }
+    // ExampleTask 使用前文的任务定义。
+    Swoole\Coroutine\run(static function () use ($task): void {
+        var_dump($task->sync(new ExampleTask('standalone')));
+    });
+} finally {
+    $supervisor->shutdown();
+    while ($supervisor->hasChildren()) {
+        $supervisor->wait();
+    }
+}
+```
+
+父进程在协程外启动、重启和回收 Worker。调用方在 Worker 的 `accepting=1` 后投递任务，在需要时用协程调用 `sync()` 或 `async()`。独立模式的停止与重启由监管父进程执行，Server 模式由 Swoole 管理。具体控制方式可参考 Process 组件的 `ProcessSupervisor`。
 
 ## 投递超时
 
@@ -134,7 +220,7 @@ while (!$this->shouldStop()) {
 
 ## 配置
 
-配置必须在调用 `attachToServer()` 前完成：
+配置必须在调用 `attachToServer()` 或 `createProcesses()` 前完成：
 
 ```php
 $config = $task->getConfig();
@@ -157,7 +243,8 @@ $config->setOnWorkerStart(
 
 $config->setOnException(
     static function (Throwable $throwable, int $workerIndex): void {
-        // Worker 级异常处理
+        error_log("Task Worker {$workerIndex} failed: {$throwable->getMessage()}");
+        throw $throwable;
     }
 );
 ```
@@ -174,9 +261,15 @@ $config->setOnException(
 | `onWorkerStart` | `null` | Worker 启动回调；每个 Worker 执行一次并接收当前 `Worker` 实例 |
 | `onException` | `null` | Worker 级异常处理回调 |
 
-`onWorkerStart` 在每个 Worker 开始监听前调用一次，适合初始化数据库连接等进程内资源。初始化期间 `accepting=0`。Socket 监听成功后，Component 调用 `onListenReady()`，Worker 才将 `accepting` 设为 `1`。启动回调抛出异常、绑定失败或初始化期间收到退出信号时，Worker 会清理状态记录。
+`onWorkerStart` 在每个 Worker 开始监听前调用一次，适合初始化数据库连接等进程内资源。初始化期间 `accepting=0`。Socket 监听成功后，Process 调用 `onListenReady()`，Worker 才将 `accepting` 设为 `1`。启动回调抛出异常、绑定失败或初始化期间收到退出信号时，Worker 会清理状态记录。
 
 完整 Unix Socket 路径由 `tempDir`、`serverName` 和 Worker ID 组成，按字节计算不能超过 100 字节；路径过长会在创建 Worker 前抛出 `InvalidArgumentException`。项目目录较深时建议将 `tempDir` 设置为 `/tmp` 等短路径。
+
+### 异常处理
+
+单个任务的异常先交给 `TaskInterface::onException()`。正常返回时，返回值可作为同步结果，该任务仍计入 `fail`。继续抛出的异常会交给 Worker 级 `onException`。未配置 Worker 级回调时，异常继续向上抛出。
+
+启动或监听失败后，Worker 级回调若只记录日志并返回，Process 的心跳定时器可能让进程继续运行，但监听不会自动恢复。应用可选择重新抛出异常，或由监管进程安排重启。判断 Worker 是否可接单时，请查看 `$task->status()` 中的 `accepting` 和 `running`，不能只看心跳。
 
 ## 状态码
 
@@ -208,8 +301,6 @@ if ($result instanceof TaskStatus) {
 | `ERROR_TRANSPORT_ERROR` | `-10` | 连接失败、发送不完整、等待完整响应时连接断开 |
 | `ERROR_CANCELED` | `-11` | 调用方协程被取消 |
 
-`sync()`、`async()` 的调用方式和已有枚举值保持兼容。升级时，请在穷举 `TaskStatus` 的 `match` 分支中处理新增的两个状态。此前统一归为 `ERROR_SOCK_TIMEOUT` 的通信故障现在会单独返回 `ERROR_TRANSPORT_ERROR`。
-
 协议响应是包含版本号、成功标记、状态码和业务数据的序列化数组。公开 API 对失败状态返回 `TaskStatus` 枚举，业务返回的负整数仍是普通 `int`，两者不会混淆。组件不负责阻止重复投递；需要幂等的任务应由应用层按业务主键处理。
 
 同步任务返回值也通过 PHP 原生序列化传输。无法序列化的返回值会被视为任务错误；编码后的响应超过 `maxPackageSize` 时返回 `ERROR_RESPONSE_TOO_LARGE`。
@@ -220,14 +311,14 @@ if ($result instanceof TaskStatus) {
 $status = $task->status();
 ```
 
-每个 Worker 的状态包含：
+每个 Worker 的状态包含以下字段。
 
 - `accepting` 为 `1` 表示可接单，初始化和退出期间为 `0`
-- `running`：正在执行的任务数
-- `success`：成功任务数
-- `fail`：失败或被丢弃的任务数
-- `pid`：Worker 进程 ID
-- `startUpTime`：Worker 启动时间戳
+- `running` 为当前占用的并发名额数
+- `success` 为成功任务数
+- `fail` 记录执行或结果序列化失败的任务数，接单前拒绝的请求不计入
+- `pid` 为 Worker 进程 ID
+- `startUpTime` 为 Worker 启动时间戳
 
 ## 运行测试
 
@@ -247,7 +338,7 @@ composer test
 {tempDir}/{serverName}.TaskWorker.{workerId}.sock
 ```
 
-**同一 `tempDir` 下同时运行的多个 Task 实例必须使用不同的 `serverName`。** 文件名固定，Component 会在绑定前清理同路径的旧 Socket。同名实例可能覆盖正在使用的监听路径。
+**同一 `tempDir` 下同时运行的多个 Task 实例必须使用不同的 `serverName`。** Process 会在绑定前清理同路径的旧 Socket。每个 Worker 必须独占自己的路径，直到进程退出。运行期间不要替换该路径上的文件。
 
 路径已被普通文件、目录或符号链接占用时，Worker 会拒绝启动。Worker 创建 Socket 时临时使用 `umask(0177)`，使 Socket 权限为 `0600`。监听就绪或绑定失败时恢复原掩码，业务代码沿用原来的文件权限设置。
 
@@ -297,24 +388,19 @@ startUpTime Worker 启动时间
 
 异步任务分配 ID 后即已接单。Worker 尝试回写 ID，关闭连接，随后在当前协程中执行业务。即使 ID 发送失败，已接单的任务仍会执行。并发名额在业务结束后释放。
 
-任务执行抛出异常时，首先调用任务自己的 `TaskInterface::onException()`：
-
-- 任务级异常处理正常返回时，其返回值可以作为同步结果，但任务计入 `fail`。
-- 任务级异常处理继续抛出时，异常到达最外层并触发一次 Worker 级 `onException` 回调。
-
 ### 投递截止时间
 
-`pushTimeOut` 在客户端转换为单调时钟截止时间。`Package::expire` 继续传递 Unix 绝对时间，Worker 收包后将剩余时间换算到本进程的单调时钟。非有限的包内截止时间会被判为非法任务包。
+客户端用单调时钟计算 `pushTimeOut` 的剩余预算，通过 `Package::expire` 传递 Unix 绝对时间。Worker 收包后只换算一次，在接单、同步结果序列化和回写时共用同一个单调时钟截止时间。非有限的包内截止时间会被判为非法任务包。
 
 Worker 在占用并发名额前检查一次过期时间，已过期的任务返回 `ERROR_PACKAGE_EXPIRE`，不会分配任务 ID 或执行业务。同步结果和异步任务 ID 都按剩余预算回写。若序列化期间预算耗尽，Worker 跳过回写。关闭投递超时后，正常响应也不设发送截止时间。协议错误、繁忙等错误帧最多等待 50 毫秒。
 
 ### 优雅退出
 
-Worker 收到 SIGTERM 后先退出调度，再由 Component 停止监听。
+Worker 收到 SIGTERM 后先退出调度，再由 Process 关闭监听。
 
 - 空闲 Worker 立即删除状态行。
 - 忙碌 Worker 将 `accepting` 设为 `0`，保留运行统计，直到最后一个任务释放并发名额时删除状态行。
 
-正常退出时，Swoole 释放监听 Socket。进程被强杀后若留下 Socket 文件，Component 会在下次启动时清理并复用该路径。
+正常退出时，Swoole 释放监听 Socket 并清理路径。进程被强杀后若留下 Socket 文件，Process 会在下次启动时清理并复用该路径。
 
 组件不会主动取消已经开始的任务。任务必须具备明确退出条件；CPU 死循环和永久阻塞会阻止 Worker 完成优雅退出。

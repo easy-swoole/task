@@ -1,6 +1,7 @@
 <?php
 
 use EasySwoole\Task\Config;
+use EasySwoole\Task\Exception\Exception as TaskException;
 use EasySwoole\Task\Internal\Deadline;
 use EasySwoole\Task\Protocol;
 use EasySwoole\Task\AbstractInterface\TaskInterface;
@@ -11,6 +12,7 @@ use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Socket;
+use Swoole\Server;
 use Swoole\Table;
 
 final class LargeTaskFixture implements TaskInterface
@@ -52,6 +54,41 @@ final class UnserializableTaskFixture implements TaskInterface
 
 final class TaskTest extends TestCase
 {
+    public function testAttachmentRetainsRegistryAndRejectsSecondAttempt(): void
+    {
+        $config = new Config();
+        $config->setWorkerNum(1);
+        $config->setTempDir('/tmp');
+        $task = new Task($config);
+        $server = $this->createMock(Server::class);
+        $server->expects(self::once())->method('addProcess')->willReturn(1);
+
+        self::assertNull($task->getProcessRegistry());
+        self::assertTrue($task->attachToServer($server));
+        self::assertCount(1, $task->getProcessRegistry()->getProcessList());
+        $this->expectException(TaskException::class);
+        $task->attachToServer($server);
+    }
+
+    public function testPartialAttachmentCannotRegisterWorkersTwice(): void
+    {
+        $config = new Config();
+        $config->setWorkerNum(2);
+        $config->setTempDir('/tmp');
+        $task = new Task($config);
+        $server = $this->createMock(Server::class);
+        $server->expects(self::exactly(2))->method('addProcess')->willReturn(1, false);
+        try {
+            $task->attachToServer($server);
+            self::fail('Expected second Worker attachment to fail');
+        } catch (RuntimeException $error) {
+            self::assertStringContainsString('TaskWorker.1', $error->getMessage());
+        }
+        self::assertNotNull($task->getProcessRegistry());
+        $this->expectException(TaskException::class);
+        $task->attachToServer($server);
+    }
+
     public function testInvalidTaskIsRejectedBeforeConnecting(): void
     {
         $this->expectException(TypeError::class);
@@ -123,7 +160,7 @@ final class TaskTest extends TestCase
         $config->setTempDir('/tmp');
         $config->setServerName('task-test-' . bin2hex(random_bytes(6)));
         $task = new Task($config);
-        $path = $task->__initProcess()[0]->getConfig()->getSocketFile();
+        $path = $task->createProcesses()[0]->getConfig()->getSocketFile();
         $this->taskTable($task)->set('0', ['accepting' => 1]);
         return [$task, $path];
     }

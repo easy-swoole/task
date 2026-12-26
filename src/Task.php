@@ -4,8 +4,8 @@
 namespace EasySwoole\Task;
 
 
-use EasySwoole\Component\Process\AbstractProcess;
-use EasySwoole\Component\Process\Socket\UnixProcessConfig;
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Process\Socket\UnixProcessConfig;
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Exception\Exception;
 use EasySwoole\Task\Internal\Deadline;
@@ -19,7 +19,7 @@ class Task
 
     private Long $taskIdAtomic;
     private Config $config;
-    private bool $attachServer = false;
+    private ?ProcessRegistry $processRegistry = null;
     private Table $table;
 
     function __construct(Config|null $config = null)
@@ -60,30 +60,34 @@ class Task
 
     public function attachToServer(Server $server): bool
     {
-        if(!$this->attachServer){
-            // 自定义进程必须在 Server 启动前添加；同一个 Task 实例禁止重复挂载。
-            $list = $this->__initProcess();
-            /** @var AbstractProcess $item */
-            foreach ($list as $item){
-                $server->addProcess($item->getProcess());
-            }
-            $this->attachServer = true;
-            return true;
-        }else{
+        if ($this->processRegistry !== null) {
             throw new Exception('task instance has already been attached to server');
         }
-
+        $registry = new ProcessRegistry();
+        foreach ($this->createProcesses() as $process) {
+            $registry->addProcess($process);
+        }
+        // Server 可能只挂载部分 Worker，开始挂载后就禁止重复登记。
+        $this->processRegistry = $registry;
+        $registry->attachToServer($server);
+        return true;
     }
 
-    public function __initProcess():array
+    public function getProcessRegistry(): ?ProcessRegistry
+    {
+        return $this->processRegistry;
+    }
+
+    /** @return array<int, Worker> 每次创建一组 Worker，交给调用方统一登记和启动。 */
+    public function createProcesses(): array
     {
         $ret = [];
         $serverName = $this->config->getServerName();
         for($i = 0;$i < $this->config->getWorkerNum();$i++){
             // 每个 Worker 使用独立 Unix Socket，共享任务 ID 原子计数器和状态表。
-            $config = new UnixProcessConfig();
-            $config->setProcessName("{$serverName}.TaskWorker.{$i}");
-            $config->setSocketFile($this->idToUnixName($i));
+            $name = "{$serverName}.TaskWorker.{$i}";
+            $config = new UnixProcessConfig($this->idToUnixName($i), $name);
+            $config->setProcessName($name);
             $config->setProcessGroup("{$serverName}.TaskWorker");
             $config->setArg([
                 'workerIndex'=>$i,

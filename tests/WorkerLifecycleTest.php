@@ -138,7 +138,7 @@ final class WorkerLifecycleTest extends TestCase
         $config->setTempDir($this->directory);
         $config->setServerName('Lifecycle');
         $this->task = new Task($config);
-        $this->worker = $this->task->__initProcess()[0];
+        $this->worker = $this->task->createProcesses()[0];
         $this->path = $this->directory . '/Lifecycle.TaskWorker.0.sock';
     }
 
@@ -156,7 +156,7 @@ final class WorkerLifecycleTest extends TestCase
 
     private function start(): void
     {
-        $pid = $this->worker->getProcess()->start();
+        $pid = $this->worker->getSwooleProcess()->start();
         self::assertGreaterThan(0, $pid);
         $this->pid = $pid;
     }
@@ -224,31 +224,68 @@ final class WorkerLifecycleTest extends TestCase
         $this->task->getConfig()->setOnWorkerStart(static function (Worker $worker): void {
             $worker->onShutDown();
         });
-        $this->worker->run($this->worker->getArg());
+        $this->worker->run($this->worker->getConfig()->getArg());
         self::assertSame([], $this->task->status());
         self::assertFileDoesNotExist($this->path);
     }
 
     public function testBindFailureRestoresUmaskAndRemovesStatus(): void
     {
-        $this->worker->getConfig()->setSocketFile($this->directory . '/missing/worker.sock');
+        $config = new EasySwoole\Process\Socket\UnixProcessConfig($this->directory . '/missing/worker.sock');
+        $config->setArg($this->worker->getConfig()->getArg());
+        $this->worker = new Worker($config);
         $mask = umask(0027);
         try {
             Coroutine\run(function () use (&$error): void {
                 try {
                     // 缺失目录时 Swoole 还可能在抛出绑定异常前发出警告。
-                    @$this->worker->run($this->worker->getArg());
-                } catch (EasySwoole\Component\Process\Exception $exception) {
+                    @$this->worker->run($this->worker->getConfig()->getArg());
+                } catch (RuntimeException $exception) {
                     $error = $exception;
                 }
             });
-            self::assertInstanceOf(EasySwoole\Component\Process\Exception::class, $error);
+            self::assertInstanceOf(RuntimeException::class, $error);
             self::assertStringContainsString(' bind ', $error->getMessage());
             self::assertSame(0027, umask());
             self::assertSame([], $this->task->status());
         } finally {
             umask($mask);
         }
+    }
+
+    public function testShutdownDuringBindingClosesLateListener(): void
+    {
+        $this->worker = new class($this->worker->getConfig()) extends Worker {
+            protected function createSocket(): Socket
+            {
+                $this->onShutDown();
+                return parent::createSocket();
+            }
+        };
+
+        $this->start();
+        $this->awaitExit();
+
+        self::assertSame([], $this->task->status());
+        self::assertFileDoesNotExist($this->path);
+    }
+
+    public function testShutdownAfterSocketPathDisappearsDoesNotWarn(): void
+    {
+        $warnings = new Atomic();
+        $this->task->getConfig()->setOnWorkerStart(static function () use ($warnings): void {
+            set_error_handler(static function () use ($warnings): bool {
+                $warnings->add();
+                return true;
+            }, E_WARNING);
+        });
+        $this->start();
+        $this->waitFor(fn () => ($this->task->status()[0]['accepting'] ?? 0) === 1);
+        unlink($this->path);
+        Process::kill($this->pid, SIGTERM);
+        $this->awaitExit();
+        self::assertSame(0, $warnings->get());
+        self::assertSame([], $this->task->status());
     }
 
     public function testStartupAndShutdownPreserveFilesAndSymlinks(): void
@@ -267,11 +304,10 @@ final class WorkerLifecycleTest extends TestCase
                     $failed->set(1);
                 }
             });
-            $this->worker = $this->task->__initProcess()[0];
+            $this->worker = $this->task->createProcesses()[0];
             $this->start();
             $this->waitFor(static fn () => $failed->get() === 1);
             self::assertSame([], $this->task->status());
-            Process::kill($this->pid, SIGTERM);
             $this->awaitExit();
             if ($kind === 'file') {
                 self::assertSame('keep', file_get_contents($this->path));
@@ -312,7 +348,7 @@ final class WorkerLifecycleTest extends TestCase
         $this->awaitExit(SIGKILL);
         self::assertSame('socket', filetype($this->path));
 
-        $this->worker = $this->task->__initProcess()[0];
+        $this->worker = $this->task->createProcesses()[0];
         $this->start();
         $this->waitFor(function (): bool {
             $row = $this->task->status()[0];
