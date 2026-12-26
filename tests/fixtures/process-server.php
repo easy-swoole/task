@@ -1,5 +1,6 @@
 <?php
 
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Process\ProcessReporter;
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Config;
@@ -32,8 +33,9 @@ $config->setServerName('ServerTest');
 $task = new Task($config);
 $server = new Server('127.0.0.1', 0, SWOOLE_PROCESS);
 $server->set(['worker_num' => 1, 'reactor_num' => 1, 'max_wait_time' => 2, 'log_file' => $directory . '/swoole.log']);
-$task->attachToServer($server);
-$registry = $task->getProcessRegistry();
+$registry = new ProcessRegistry();
+$task->attachRegistry($registry);
+$registry->attachToServer($server);
 $reporter = null;
 $timer = null;
 

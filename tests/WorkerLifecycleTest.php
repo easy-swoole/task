@@ -1,5 +1,6 @@
 <?php
 
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Config;
 use EasySwoole\Task\Package;
@@ -138,7 +139,10 @@ final class WorkerLifecycleTest extends TestCase
         $config->setTempDir($this->directory);
         $config->setServerName('Lifecycle');
         $this->task = new Task($config);
-        $this->worker = $this->task->createProcesses()[0];
+        $registry = new ProcessRegistry(8);
+        $this->task->attachRegistry($registry);
+        // 单独测试 Worker 的退出行为，不启动注册器的心跳定时器。
+        $this->worker = new Worker($registry->getProcess('Lifecycle.TaskWorker.0')->getConfig());
         $this->path = $this->directory . '/Lifecycle.TaskWorker.0.sock';
     }
 
@@ -304,7 +308,7 @@ final class WorkerLifecycleTest extends TestCase
                     $failed->set(1);
                 }
             });
-            $this->worker = $this->task->createProcesses()[0];
+            $this->worker = new Worker($this->worker->getConfig());
             $this->start();
             $this->waitFor(static fn () => $failed->get() === 1);
             self::assertSame([], $this->task->status());
@@ -348,7 +352,7 @@ final class WorkerLifecycleTest extends TestCase
         $this->awaitExit(SIGKILL);
         self::assertSame('socket', filetype($this->path));
 
-        $this->worker = $this->task->createProcesses()[0];
+        $this->worker = new Worker($this->worker->getConfig());
         $this->start();
         $this->waitFor(function (): bool {
             $row = $this->task->status()[0];

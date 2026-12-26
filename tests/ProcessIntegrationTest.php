@@ -106,11 +106,10 @@ final class ProcessIntegrationTest extends TestCase
             }
         });
         $task = new Task($config);
-        $worker = $task->createProcesses()[0];
         $registry = new ProcessRegistry(8);
-        $registry->addProcess($worker);
-        self::assertNull($task->getProcessRegistry());
-        $id = $worker->getConfig()->getProcessId();
+        $task->attachRegistry($registry);
+        $id = $config->getServerName() . '.TaskWorker.0';
+        $worker = $registry->getProcess($id);
         $supervisor = new ProcessSupervisor($registry);
         $supervisor->start();
         try {
@@ -133,9 +132,7 @@ final class ProcessIntegrationTest extends TestCase
         $config->setServerName('ProcessTest');
         $task = new Task($config);
         $registry = new ProcessRegistry(8);
-        foreach ($task->createProcesses() as $worker) {
-            $registry->addProcess($worker);
-        }
+        $task->attachRegistry($registry);
         ProcessProbeTask::$blockingPid = new Atomic();
         $supervisor = new ProcessSupervisor($registry);
         $supervisor->start();
@@ -162,6 +159,13 @@ final class ProcessIntegrationTest extends TestCase
             $this->await(static fn () => $registry->getProcessInfo($id)['maxHeartbeatDelayMs'] >= 300);
             $this->await(static fn () => array_sum(array_column($task->status(), 'running')) === 0);
 
+            // 先回收另一个 Worker，确保重启后的任务只能由新进程接单。
+            foreach (array_keys($registry->getProcessList()) as $otherId) {
+                if ($otherId !== $id) {
+                    self::assertTrue($supervisor->stop($otherId));
+                    $this->await(static fn () => $supervisor->wait(false));
+                }
+            }
             self::assertTrue($supervisor->restart($id));
             $this->await(static fn () => $supervisor->wait(false));
             $replacement = $this->await(static function () use ($registry, $id, $row) {
@@ -170,10 +174,14 @@ final class ProcessIntegrationTest extends TestCase
                     ? $current : null;
             });
             self::assertNotSame($blockingPid, $replacement['pid']);
+            $this->await(static fn () =>
+                (array_column($task->status(), 'accepting', 'pid')[$replacement['pid']] ?? 0) === 1
+            );
             Coroutine\run(static function () use ($task, &$reply): void {
                 $reply = $task->sync(new ProcessProbeTask());
             });
-            self::assertIsInt($reply['pid']);
+            self::assertIsArray($reply);
+            self::assertSame($replacement['pid'], $reply['pid']);
         } finally {
             $this->stopSupervisor($supervisor);
         }

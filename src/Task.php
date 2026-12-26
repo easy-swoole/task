@@ -10,7 +10,6 @@ use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Exception\Exception;
 use EasySwoole\Task\Internal\Deadline;
 use Swoole\Atomic\Long;
-use Swoole\Server;
 use Swoole\Table;
 
 class Task
@@ -19,13 +18,13 @@ class Task
 
     private Long $taskIdAtomic;
     private Config $config;
-    private ?ProcessRegistry $processRegistry = null;
+    private bool $registered = false;
     private Table $table;
 
     function __construct(Config|null $config = null)
     {
         $this->taskIdAtomic = new Long(0);
-        // Table 在父进程创建，Server fork 出来的业务进程和 Task Worker 会共享同一份运行状态。
+        // Table 在父进程创建，业务进程和 Task Worker 通过 fork 共享运行状态。
         // 客户端依赖 accepting 和 running 选择当前可以接单且相对空闲的 Worker。
         $this->table = new Table(512);
         $this->table->column('accepting',Table::TYPE_INT,1);
@@ -56,48 +55,34 @@ class Task
         return $ret;
     }
 
-
-
-    public function attachToServer(Server $server): bool
+    public function attachRegistry(ProcessRegistry $registry): void
     {
-        if ($this->processRegistry !== null) {
-            throw new Exception('task instance has already been attached to server');
+        if ($this->registered) {
+            throw new Exception('task instance has already been attached to a registry');
         }
-        $registry = new ProcessRegistry();
-        foreach ($this->createProcesses() as $process) {
-            $registry->addProcess($process);
-        }
-        // Server 可能只挂载部分 Worker，开始挂载后就禁止重复登记。
-        $this->processRegistry = $registry;
-        $registry->attachToServer($server);
-        return true;
-    }
 
-    public function getProcessRegistry(): ?ProcessRegistry
-    {
-        return $this->processRegistry;
-    }
-
-    /** @return array<int, Worker> 每次创建一组 Worker，交给调用方统一登记和启动。 */
-    public function createProcesses(): array
-    {
-        $ret = [];
+        // 先构造全部 Worker，避免路径或进程 ID 校验失败时留下部分定义。
+        $workers = [];
         $serverName = $this->config->getServerName();
-        for($i = 0;$i < $this->config->getWorkerNum();$i++){
+        for ($i = 0; $i < $this->config->getWorkerNum(); $i++) {
             // 每个 Worker 使用独立 Unix Socket，共享任务 ID 原子计数器和状态表。
             $name = "{$serverName}.TaskWorker.{$i}";
             $config = new UnixProcessConfig($this->idToUnixName($i), $name);
             $config->setProcessName($name);
             $config->setProcessGroup("{$serverName}.TaskWorker");
             $config->setArg([
-                'workerIndex'=>$i,
-                'taskIdAtomic'=>$this->taskIdAtomic,
-                'taskConfig'=>$this->config,
-                'infoTable'=>$this->table
+                'workerIndex' => $i,
+                'taskIdAtomic' => $this->taskIdAtomic,
+                'taskConfig' => $this->config,
+                'infoTable' => $this->table,
             ]);
-            $ret[$i] = new Worker($config);
+            $workers[] = new Worker($config);
         }
-        return  $ret;
+
+        foreach ($workers as $worker) {
+            $registry->addProcess($worker);
+        }
+        $this->registered = true;
     }
 
     public function async(TaskInterface $task,float|null $pushTimeOut = null): int|TaskStatus

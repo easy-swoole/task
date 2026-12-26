@@ -1,5 +1,8 @@
 <?php
 
+use EasySwoole\Process\AbstractProcess;
+use EasySwoole\Process\ProcessConfig;
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Task\Config;
 use EasySwoole\Task\Exception\Exception as TaskException;
 use EasySwoole\Task\Internal\Deadline;
@@ -7,12 +10,12 @@ use EasySwoole\Task\Protocol;
 use EasySwoole\Task\AbstractInterface\TaskInterface;
 use EasySwoole\Task\Task;
 use EasySwoole\Task\TaskStatus;
+use EasySwoole\Task\Worker;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Socket;
-use Swoole\Server;
 use Swoole\Table;
 
 final class LargeTaskFixture implements TaskInterface
@@ -54,39 +57,62 @@ final class UnserializableTaskFixture implements TaskInterface
 
 final class TaskTest extends TestCase
 {
-    public function testAttachmentRetainsRegistryAndRejectsSecondAttempt(): void
-    {
-        $config = new Config();
-        $config->setWorkerNum(1);
-        $config->setTempDir('/tmp');
-        $task = new Task($config);
-        $server = $this->createMock(Server::class);
-        $server->expects(self::once())->method('addProcess')->willReturn(1);
-
-        self::assertNull($task->getProcessRegistry());
-        self::assertTrue($task->attachToServer($server));
-        self::assertCount(1, $task->getProcessRegistry()->getProcessList());
-        $this->expectException(TaskException::class);
-        $task->attachToServer($server);
-    }
-
-    public function testPartialAttachmentCannotRegisterWorkersTwice(): void
+    public function testCallerCanRegisterOtherProcessesAlongsideTaskWorkers(): void
     {
         $config = new Config();
         $config->setWorkerNum(2);
+        $config->setServerName('Demo');
         $config->setTempDir('/tmp');
         $task = new Task($config);
-        $server = $this->createMock(Server::class);
-        $server->expects(self::exactly(2))->method('addProcess')->willReturn(1, false);
-        try {
-            $task->attachToServer($server);
-            self::fail('Expected second Worker attachment to fail');
-        } catch (RuntimeException $error) {
-            self::assertStringContainsString('TaskWorker.1', $error->getMessage());
+        $registry = new ProcessRegistry(8);
+        $task->attachRegistry($registry);
+        $bridgeConfig = new ProcessConfig('bridge');
+        $bridgeConfig->setProcessName('Bridge')->setProcessGroup('App');
+        $bridge = new class($bridgeConfig) extends AbstractProcess {
+            protected function run(mixed $arg): void {}
+        };
+        $registry->addProcess($bridge);
+
+        self::assertCount(3, $registry->getProcessList());
+        self::assertSame($bridge, $registry->getProcess('bridge'));
+        foreach ([0, 1] as $index) {
+            $worker = $registry->getProcess("Demo.TaskWorker.{$index}");
+            self::assertInstanceOf(Worker::class, $worker);
+            self::assertSame("/tmp/Demo.TaskWorker.{$index}.sock", $worker->getConfig()->getSocketFile());
         }
-        self::assertNotNull($task->getProcessRegistry());
+        self::assertSame([], $task->status());
+        self::assertSame([], $registry->getProcessInfoList());
+    }
+
+    public function testTaskCannotBeRegisteredWithTwoRegistries(): void
+    {
+        $config = new Config();
+        $config->setTempDir('/tmp');
+        $task = new Task($config);
+        $task->attachRegistry(new ProcessRegistry(8));
         $this->expectException(TaskException::class);
-        $task->attachToServer($server);
+        $task->attachRegistry(new ProcessRegistry(8));
+    }
+
+    public function testFailedWorkerValidationLeavesRegistryUntouchedAndAllowsRetry(): void
+    {
+        $config = new Config();
+        $config->setWorkerNum(11);
+        $config->setServerName('Demo');
+        // 编号 0 到 9 的路径刚好 100 字节，编号 10 超出限制。
+        $config->setTempDir(str_repeat('x', Task::MAX_UNIX_SOCKET_PATH_LENGTH - strlen('/Demo.TaskWorker.0.sock')));
+        $task = new Task($config);
+        $registry = new ProcessRegistry(16);
+        try {
+            $task->attachRegistry($registry);
+            self::fail('Expected the last Worker path to exceed the limit');
+        } catch (InvalidArgumentException $error) {
+            self::assertStringContainsString('unix socket path', $error->getMessage());
+        }
+        self::assertSame([], $registry->getProcessList());
+        $config->setTempDir('/tmp');
+        $task->attachRegistry($registry);
+        self::assertCount(11, $registry->getProcessList());
     }
 
     public function testInvalidTaskIsRejectedBeforeConnecting(): void
@@ -160,7 +186,9 @@ final class TaskTest extends TestCase
         $config->setTempDir('/tmp');
         $config->setServerName('task-test-' . bin2hex(random_bytes(6)));
         $task = new Task($config);
-        $path = $task->createProcesses()[0]->getConfig()->getSocketFile();
+        $registry = new ProcessRegistry(8);
+        $task->attachRegistry($registry);
+        $path = $registry->getProcess($config->getServerName() . '.TaskWorker.0')->getConfig()->getSocketFile();
         $this->taskTable($task)->set('0', ['accepting' => 1]);
         return [$task, $path];
     }

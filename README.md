@@ -54,50 +54,13 @@ final class ExampleTask implements TaskInterface
 
 任务实例会随 `Package` 使用 PHP 原生序列化传递给 Worker，因此任务属性也会一并保留。任务对象及其属性必须可序列化，不要保存闭包、连接、文件句柄等无法序列化的运行时资源。
 
-必须传入任务实例，不支持传递类名。任务需要构造参数时，应先在应用层完成实例化：
+投递时传入任务实例，构造参数由应用提供。
 
-```php
-$task->async(new ExampleTask('EasySwoole'));
-```
+## 注册 Task Worker
 
-## 基本使用
+主框架或应用在 fork 前创建并持有 `ProcessRegistry`。如果框架已经提供注册器，直接复用该实例。Task 只登记进程定义，进程的启动、重启和回收由调用方统一管理。
 
-以下示例使用前文定义的 `ExampleTask`，假设该类已配置自动加载。在 Server 启动前调用 `attachToServer()`，在请求协程中投递任务。
-
-```php
-<?php
-
-use EasySwoole\Task\Task;
-use Swoole\Http\Server;
-
-require __DIR__ . '/vendor/autoload.php';
-
-$server = new Server('127.0.0.1', 9501);
-$task = new Task();
-$task->attachToServer($server);
-
-$server->on('Request', static function ($request, $response) use ($task): void {
-    $taskId = $task->async(new ExampleTask('async'));
-    $result = $task->sync(new ExampleTask('sync'));
-    $response->end(json_encode(['taskId' => $taskId, 'result' => $result]));
-});
-$server->start();
-```
-
-每个 `Task` 实例只能挂载一次。`attachToServer()` 会先保存注册器，再逐个挂载 Worker。即使中途失败，也不能对同一实例重复挂载，以免重复登记已经添加的进程。
-
-挂载后可以通过注册器查看 Task Worker 的心跳、内存和启动代次。
-
-```php
-$registry = $task->getProcessRegistry();
-$processes = $registry->getProcessInfoList();
-```
-
-实际记录在 Worker 启动后出现。注册器必须在 Server fork 前创建，并由查询进程继承同一实例。
-
-## 与其他进程共用注册器
-
-使用 `createProcesses()` 取得 Task Worker，把它们放入应用创建的同一个注册器，再统一挂载。
+以下示例将 Task、Crontab 和自定义进程登记到同一个注册器。只使用 Task 时，省略最后两行即可。
 
 ```php
 use EasySwoole\Process\ProcessRegistry;
@@ -105,63 +68,29 @@ use EasySwoole\Task\Task;
 
 $registry = new ProcessRegistry();
 $task = new Task();
+$task->getConfig()->setWorkerNum(3);
 
-foreach ($task->createProcesses() as $worker) {
-    $registry->addProcess($worker);
-}
-// 在这里继续登记应用的其他自定义进程。
-$registry->attachToServer($server);
-$server->start();
+$task->attachRegistry($registry);
+$crontab->attachRegistry($registry);
+$registry->addProcess($bridgeProcess);
 ```
 
-此流程由应用持有注册器并负责挂载，进程信息通过 `$registry` 查询。`Task::getProcessRegistry()` 在此流程返回 `null`，该方法仅返回 `Task::attachToServer()` 创建的注册器。
+在注册前完成配置。每个 Task 实例只能成功注册一次。Worker 的进程 ID 为 `<serverName>.TaskWorker.<编号>`，最长 63 字节，在同一注册器内必须唯一。
 
-每次 `createProcesses()` 创建一组新的 Worker。配置应在创建前完成，同一组任务的 Socket 路径由一批运行中的 Worker 独占。Worker 的进程 ID 为 `<serverName>.TaskWorker.<编号>`，长度受 Process 组件的 63 字节限制；同一注册器中 ID 唯一。
+**注册抛出异常时，应中止本次启动。** 注册器逐个添加进程，失败前已添加的定义不会自动回滚。修正配置后，使用新的注册器重新启动应用。
 
-## 独立启动 Task Worker
+所有组件登记完成后，调用方可以通过 `$registry->attachToServer($server)` 交给 Swoole Server 托管，也可以使用 `ProcessSupervisor` 独立管理进程。
 
-独立命令行父进程可以用 `ProcessSupervisor` 启动和回收 Worker。
+### 投递任务
+
+Worker 就绪后，在业务协程中使用注册时的 Task 实例投递任务。以下示例使用前文定义的 `ExampleTask`。
 
 ```php
-use EasySwoole\Process\ProcessRegistry;
-use EasySwoole\Process\ProcessSupervisor;
-use EasySwoole\Task\Config;
-use EasySwoole\Task\Task;
-
-require __DIR__ . '/vendor/autoload.php';
-
-$config = new Config();
-$config->setTempDir('/tmp');
-$config->setServerName('TaskDemo');
-$task = new Task($config);
-$registry = new ProcessRegistry();
-foreach ($task->createProcesses() as $worker) {
-    $registry->addProcess($worker);
-}
-$supervisor = new ProcessSupervisor($registry);
-$supervisor->start();
-
-try {
-    $deadline = microtime(true) + 5;
-    while (!array_filter($task->status(), static fn (array $worker) => $worker['accepting'] === 1)) {
-        if (microtime(true) >= $deadline) {
-            throw new RuntimeException('Task Worker 启动超时');
-        }
-        usleep(10_000);
-    }
-    // ExampleTask 使用前文的任务定义。
-    Swoole\Coroutine\run(static function () use ($task): void {
-        var_dump($task->sync(new ExampleTask('standalone')));
-    });
-} finally {
-    $supervisor->shutdown();
-    while ($supervisor->hasChildren()) {
-        $supervisor->wait();
-    }
-}
+$taskId = $task->async(new ExampleTask('async'));
+$result = $task->sync(new ExampleTask('sync'));
 ```
 
-父进程在协程外启动、重启和回收 Worker。调用方在 Worker 的 `accepting=1` 后投递任务，在需要时用协程调用 `sync()` 或 `async()`。独立模式的停止与重启由监管父进程执行，Server 模式由 Swoole 管理。具体控制方式可参考 Process 组件的 `ProcessSupervisor`。
+通过 `$task->status()` 查看任务负载和接单状态。进程启动后，调用方可通过 `$registry->getProcessInfoList()` 查看共享注册器中各进程的心跳、内存和启动代次。
 
 ## 投递超时
 
@@ -220,7 +149,7 @@ while (!$this->shouldStop()) {
 
 ## 配置
 
-配置必须在调用 `attachToServer()` 或 `createProcesses()` 前完成：
+调用 `attachRegistry()` 前，先设置 Worker 数量、Socket 路径和业务回调。
 
 ```php
 $config = $task->getConfig();
@@ -330,7 +259,7 @@ composer test
 
 ### 进程与共享状态
 
-`Task` 在 Swoole Server 启动前创建一个共享 `Swoole\Table` 和一个共享任务 ID 原子计数器，然后按照 `workerNum` 创建独立的 Task Worker 进程。
+`Task` 在构造时创建共享的 `Swoole\Table` 和任务 ID 原子计数器。`attachRegistry()` 按照 `workerNum` 创建 Worker 定义，业务进程和 Task Worker 通过 fork 继承同一份共享状态。
 
 每个 Worker 拥有独立的 Unix Domain Socket，文件名格式为：
 

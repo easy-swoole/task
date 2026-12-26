@@ -1,5 +1,6 @@
 <?php
 
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Task\Config;
 use EasySwoole\Task\Task;
 use EasySwoole\Task\Worker;
@@ -16,11 +17,13 @@ final class WorkerShutdownTest extends TestCase
         $config->setWorkerNum(1);
         $config->setTempDir('/tmp');
         $task = new Task($config);
-        $worker = $task->createProcesses()[0];
         $config->setOnWorkerStart(static function (Worker $startedWorker) use ($task, &$startup): void {
             $startup = [$startedWorker, $task->status()[0]['accepting']];
             throw new RuntimeException('worker-started');
         });
+        $registry = new ProcessRegistry(8);
+        $task->attachRegistry($registry);
+        $worker = $registry->getProcess($config->getServerName() . '.TaskWorker.0');
 
         try {
             $worker->run($worker->getConfig()->getArg());
@@ -74,7 +77,9 @@ final class WorkerShutdownTest extends TestCase
         $config->setServerName('ShutdownTest' . bin2hex(random_bytes(3)));
         $config->setTempDir($tempDir);
         $task = new Task($config);
-        $worker = $task->createProcesses()[0];
+        $registry = new ProcessRegistry(8);
+        $task->attachRegistry($registry);
+        $worker = new Worker($registry->getProcess($config->getServerName() . '.TaskWorker.0')->getConfig());
         $pid = $worker->getSwooleProcess()->start();
         $socketFile = $tempDir . '/' . $config->getServerName() . '.TaskWorker.0.sock';
 
